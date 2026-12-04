@@ -425,6 +425,16 @@ def build_default_idle_state(region: str = "ewr", server_name: str = "^5Hyper^4s
     }
 
 
+def extract_quic_long_dcid(data: bytes) -> bytes | None:
+    """Extract Destination Connection ID from a QUIC Long Header packet (RFC 9000 §17.2)."""
+    if len(data) < 6:
+        return None
+    dcid_len = data[5]
+    if dcid_len > 20 or len(data) < 6 + dcid_len:
+        return None
+    return data[6 : 6 + dcid_len]
+
+
 def is_quic_long_header(data: bytes) -> bool:
     """Detect RFC 9000 QUIC v1 / RFC 9369 QUIC v2 Long Header datagrams (Initial/0-RTT/Handshake/Retry)."""
     if len(data) < 7:
@@ -904,11 +914,13 @@ if HAS_AIOQUIC:
             # 2. QUIC Long Header (v1/v2 Initial, 0-RTT, Handshake, Retry)
             if is_quic_long_header(data):
                 if is_quic_initial_packet(data):
-                    ip = addr[0]
-                    if self.active_connection_count() >= self.max_conns or not self.idle.quic_limiter.allow(ip):
-                        self.idle.stats["dropped_ratelimit"] += 1
-                        return
-                    self.idle.stats["wt_handshakes"] += 1
+                    dcid = extract_quic_long_dcid(data)
+                    if dcid is None or dcid not in self._protocols:
+                        ip = addr[0]
+                        if self.active_connection_count() >= self.max_conns or not self.idle.quic_limiter.allow(ip):
+                            self.idle.stats["dropped_ratelimit"] += 1
+                            return
+                        self.idle.stats["wt_handshakes"] += 1
                 try:
                     super().datagram_received(data, addr)
                 except Exception as e:

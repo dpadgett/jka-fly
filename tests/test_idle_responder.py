@@ -443,6 +443,8 @@ def main():
                         await asyncio.wait_for(cli.closed_ev.wait(), timeout=2.0)
 
                 asyncio.run(run_wt_checks())
+                assert idle_wt.stats["wt_handshakes"] == 2, f"expected 2 handshakes (1 probe + 1 CONNECT), got {idle_wt.stats['wt_handshakes']}"
+                assert idle_wt.stats["dropped_ratelimit"] == 0, f"unexpected ratelimit drops: {idle_wt.stats}"
             finally:
                 idle_wt.shutting_down = True
                 idle_wt.close_udp()
