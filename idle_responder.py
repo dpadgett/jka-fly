@@ -19,6 +19,9 @@ While the performance-1x game servers (ewr/lhr) are stopped ($0 compute):
   stops itself so idle + game server never run simultaneously.
 """
 
+import asyncio
+import base64
+import datetime
 import hashlib
 import hmac
 import http.client
@@ -30,6 +33,7 @@ import select
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -42,7 +46,36 @@ try:
 except ImportError:
     maxminddb = None
 
+for _pydeps_cand in (
+    "/app/.pydeps",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".pydeps"),
+):
+    if os.path.isdir(_pydeps_cand) and _pydeps_cand not in sys.path:
+        sys.path.insert(0, _pydeps_cand)
+
+try:
+    from aioquic.asyncio.protocol import QuicConnectionProtocol  # type: ignore
+    from aioquic.asyncio.server import QuicServer  # type: ignore
+    from aioquic.h3.connection import H3_ALPN, H3Connection  # type: ignore
+    from aioquic.h3.events import DataReceived, DatagramReceived, HeadersReceived  # type: ignore
+    from aioquic.quic.configuration import QuicConfiguration  # type: ignore
+    from aioquic.quic.events import ConnectionTerminated, QuicEvent  # type: ignore
+    from cryptography import x509  # type: ignore
+    from cryptography.hazmat.primitives import hashes, serialization  # type: ignore
+    from cryptography.hazmat.primitives.asymmetric import ec  # type: ignore
+    from cryptography.x509.oid import NameOID  # type: ignore
+
+    HAS_AIOQUIC = True
+except ImportError:
+    HAS_AIOQUIC = False
+
 OOB_PREFIX = b"\xff\xff\xff\xff"
+QUIC_VERSIONS = (b"\x00\x00\x00\x01", b"\x6b\x33\x43\xcf")
+H3_SETTING_WEBTRANSPORT_MAX_SESSIONS = 0xC671706A
+WT_CERT_R2_KEY = "config/wt_cert.pem"
+WT_KEY_R2_KEY = "config/wt_key.pem"
+WT_CERT_MIN_REMAINING_S = 6 * 3600
+WT_CERT_MAX_LIFETIME_S = 14 * 86400
 HEARTBEAT_GAME = "QuakeArena-1"
 HEARTBEAT_INTERVAL_S = int(os.environ.get("IDLE_HEARTBEAT_INTERVAL", "300"))
 IDLE_STATE_R2_KEY = "config/idle_state.json"
@@ -392,6 +425,15 @@ def build_default_idle_state(region: str = "ewr", server_name: str = "^5Hyper^4s
     }
 
 
+def is_quic_long_header(data: bytes) -> bool:
+    """Detect RFC 9000 QUIC v1 / RFC 9369 QUIC v2 Long Header datagrams (Initial/0-RTT/Handshake/Retry)."""
+    if len(data) < 7:
+        return False
+    if (data[0] & 0xC0) != 0xC0:
+        return False
+    return data[1:5] in QUIC_VERSIONS
+
+
 def is_quic_initial_packet(data: bytes) -> bool:
     """Detect RFC 9000 QUIC v1 / RFC 9369 QUIC v2 Initial datagrams (WebTransport browser connects)."""
     if len(data) < 1200:
@@ -523,6 +565,373 @@ class R2LiteClient:
             log(f"[R2] GET {key} error: {e}")
             return None
 
+    def put_bytes(
+        self,
+        key: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+        timeout: float = 10.0,
+    ) -> bool:
+        if not self.enabled or self.parsed is None:
+            return False
+        host = self.parsed.netloc
+        path_raw = f"/{self.bucket}/{key.lstrip('/')}"
+        canonical_uri = urllib.parse.quote(path_raw, safe="/~-_.")
+        now = time.gmtime()
+        amz_date = time.strftime("%Y%m%dT%H%M%SZ", now)
+        date_stamp = time.strftime("%Y%m%d", now)
+        payload_hash = hashlib.sha256(data).hexdigest()
+        canonical_headers = (
+            f"content-type:{content_type}\n"
+            f"host:{host}\n"
+            f"x-amz-content-sha256:{payload_hash}\n"
+            f"x-amz-date:{amz_date}\n"
+        )
+        signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date"
+        canonical_request = f"PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        scope = f"{date_stamp}/{self.region}/s3/aws4_request"
+        string_to_sign = (
+            f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+            f"{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+        )
+        k_date = self._hmac(("AWS4" + self.secret_key).encode("utf-8"), date_stamp)
+        k_region = self._hmac(k_date, self.region)
+        k_service = self._hmac(k_region, "s3")
+        k_signing = self._hmac(k_service, "aws4_request")
+        sig = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        auth = f"AWS4-HMAC-SHA256 Credential={self.access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+        url = f"{self.endpoint}{canonical_uri}"
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="PUT",
+            headers={
+                "Host": host,
+                "Content-Type": content_type,
+                "x-amz-content-sha256": payload_hash,
+                "x-amz-date": amz_date,
+                "Authorization": auth,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return 200 <= resp.status < 300
+        except Exception as e:
+            log(f"[R2] PUT {key} error: {e}")
+            return False
+
+
+def validate_wt_cert_pem(
+    cert_pem: bytes, key_pem: bytes, min_remaining_s: float = WT_CERT_MIN_REMAINING_S
+) -> tuple[str, datetime.datetime] | None:
+    """Return (sha256_b64, not_after) if cert+key are a valid WebTransport ECDSA pair <= 14d."""
+    if not HAS_AIOQUIC or not cert_pem or not key_pem:
+        return None
+    try:
+        cert = x509.load_pem_x509_certificate(cert_pem)
+        priv = serialization.load_pem_private_key(key_pem, password=None)
+        pub_cert = cert.public_key()
+        pub_priv = priv.public_key()
+        if not isinstance(pub_cert, ec.EllipticCurvePublicKey):
+            return None
+        if pub_cert.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ) != pub_priv.public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ):
+            return None
+        now = datetime.datetime.now(datetime.timezone.utc)
+        not_before = cert.not_valid_before_utc
+        not_after = cert.not_valid_after_utc
+        lifetime_s = (not_after - not_before).total_seconds()
+        remaining_s = (not_after - now).total_seconds()
+        if not (0 < lifetime_s <= WT_CERT_MAX_LIFETIME_S and not_before <= now and remaining_s > min_remaining_s):
+            return None
+        der = cert.public_bytes(serialization.Encoding.DER)
+        sha256_b64 = base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
+        return sha256_b64, not_after
+    except Exception:
+        return None
+
+
+def generate_wt_cert_pem(public_ip: str = "", cert_days: float = 13.0) -> tuple[bytes, bytes, str, datetime.datetime]:
+    """Generate a WebTransport-compliant self-signed ECDSA P-256 certificate (<= 14 days)."""
+    clamped_days = max(1.0, min(13.8, float(cert_days)))
+    priv = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.timezone.utc)
+    not_before = now - datetime.timedelta(minutes=30)
+    not_after = now + datetime.timedelta(days=clamped_days)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "OpenJK WebTransport Sidecar")])
+
+    san_entries: list[x509.GeneralName] = []
+    seen_ips: set[object] = set()
+    for ip_s in ("127.0.0.1", "::1", public_ip):
+        ip_s = (ip_s or "").strip()
+        if not ip_s:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(ip_s)
+            if not ip_obj.is_unspecified and ip_obj not in seen_ips:
+                seen_ips.add(ip_obj)
+                san_entries.append(x509.IPAddress(ip_obj))
+        except ValueError:
+            pass
+    san_entries.append(x509.DNSName("localhost"))
+
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(priv.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before)
+        .not_valid_after(not_after)
+        .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+        .sign(priv, hashes.SHA256())
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    key_pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    der = cert.public_bytes(serialization.Encoding.DER)
+    sha256_b64 = base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
+    return cert_pem, key_pem, sha256_b64, not_after
+
+
+def ensure_wt_cert(
+    r2: R2LiteClient,
+    cert_dir: str,
+    public_ip: str = "",
+    min_remaining_s: float = WT_CERT_MIN_REMAINING_S,
+) -> tuple[str, str, str, datetime.datetime, str]:
+    """Load shared game-server WT cert from R2, or generate & upload a fresh 13d ECDSA P-256 cert."""
+    os.makedirs(cert_dir, mode=0o700, exist_ok=True)
+    cert_path = os.path.join(cert_dir, "cert.pem")
+    key_path = os.path.join(cert_dir, "key.pem")
+
+    source = "generated"
+    cert_pem: bytes | None = None
+    key_pem: bytes | None = None
+    validated: tuple[str, datetime.datetime] | None = None
+
+    if r2.enabled:
+        r2_cert = r2.get_bytes(WT_CERT_R2_KEY, timeout=8.0)
+        r2_key = r2.get_bytes(WT_KEY_R2_KEY, timeout=8.0)
+        if r2_cert and r2_key:
+            validated = validate_wt_cert_pem(r2_cert, r2_key, min_remaining_s=min_remaining_s)
+            if validated is not None:
+                cert_pem, key_pem = r2_cert, r2_key
+                source = "r2"
+            else:
+                log("[WT] R2 wt_cert.pem is expired or near expiry; rotating fresh 13d ECDSA P-256 cert")
+
+    if validated is None:
+        cert_pem, key_pem, sha256_b64, not_after = generate_wt_cert_pem(public_ip=public_ip)
+        if r2.enabled:
+            ok_c = r2.put_bytes(WT_CERT_R2_KEY, cert_pem, content_type="application/x-pem-file")
+            ok_k = r2.put_bytes(WT_KEY_R2_KEY, key_pem, content_type="application/x-pem-file")
+            if ok_c and ok_k:
+                log(f"[WT] Synced rotated cert to R2 ({WT_CERT_R2_KEY}, sha256={sha256_b64})")
+    else:
+        sha256_b64, not_after = validated
+
+    assert cert_pem is not None and key_pem is not None
+    with open(cert_path, "wb") as f:
+        f.write(cert_pem)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, key_pem)
+    finally:
+        os.close(fd)
+
+    return cert_path, key_path, sha256_b64, not_after, source
+
+
+if HAS_AIOQUIC:
+    class _IdleH3Connection(H3Connection):
+        """H3Connection advertising both legacy ENABLE_WEBTRANSPORT and WEBTRANSPORT_MAX_SESSIONS."""
+
+        def _get_local_settings(self) -> dict[int, int]:
+            settings = super()._get_local_settings()
+            if self._enable_webtransport:
+                settings[H3_SETTING_WEBTRANSPORT_MAX_SESSIONS] = 64
+            return settings
+
+    class IdleWebTransportProtocol(QuicConnectionProtocol):
+        """Minimal HTTP/3 + WebTransport endpoint for wt_probe.py and one-click browser wake."""
+
+        def __init__(self, *args, idle: "IdleResponder", **kwargs):
+            super().__init__(*args, **kwargs)
+            self.idle = idle
+            self._h3: _IdleH3Connection | None = None
+            self._sessions: set[int] = set()
+
+        def _peer_addr(self) -> tuple[str, int]:
+            try:
+                paths = getattr(self._quic, "_network_paths", None)
+                if paths and len(paths) > 0 and paths[0].addr:
+                    raw_ip = str(paths[0].addr[0]).strip()
+                    port = int(paths[0].addr[1])
+                    ip_obj = ipaddress.ip_address(raw_ip)
+                    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+                        raw_ip = str(ip_obj.ipv4_mapped)
+                    return raw_ip, port
+            except Exception:
+                pass
+            return "0.0.0.0", 0
+
+        def quic_event_received(self, event: QuicEvent) -> None:
+            if isinstance(event, ConnectionTerminated):
+                self._sessions.clear()
+                return
+
+            if self._h3 is None:
+                self._h3 = _IdleH3Connection(self._quic, enable_webtransport=True)
+
+            for h3_event in self._h3.handle_event(event):
+                self._handle_h3_event(h3_event)
+
+        def _send_http_response(self, stream_id: int, status: int, content_type: str, body: bytes) -> None:
+            if self._h3 is None:
+                return
+            self._h3.send_headers(
+                stream_id=stream_id,
+                headers=[
+                    (b":status", str(status).encode("ascii")),
+                    (b"content-type", content_type.encode("ascii")),
+                    (b"access-control-allow-origin", b"*"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+                end_stream=(len(body) == 0),
+            )
+            if body:
+                self._h3.send_data(stream_id=stream_id, data=body, end_stream=True)
+            self.transmit()
+
+        def _handle_h3_event(self, event) -> None:
+            if self._h3 is None:
+                return
+            if isinstance(event, HeadersReceived):
+                headers = {k.lower(): v for k, v in event.headers}
+                method = headers.get(b":method", b"").decode("ascii", "ignore")
+                protocol = headers.get(b":protocol", b"").decode("ascii", "ignore")
+                path = headers.get(b":path", b"/").decode("utf-8", "ignore")
+
+                if method == "CONNECT" and protocol == "webtransport":
+                    clean_path = path.split("?", 1)[0]
+                    if not clean_path.startswith("/jk/"):
+                        self._send_http_response(event.stream_id, 404, "text/plain", b"Unknown WebTransport route")
+                        return
+                    self._sessions.add(event.stream_id)
+                    self.idle.stats["wt_connects"] += 1
+                    peer_ip, peer_port = self._peer_addr()
+                    self.idle.trigger_wake(reason="webtransport-connect", peer=f"{peer_ip}:{peer_port}")
+                    self._h3.send_headers(
+                        stream_id=event.stream_id,
+                        headers=[(b":status", b"200")],
+                        end_stream=False,
+                    )
+                    self.transmit()
+                    log(f"[WT] Accepted CONNECT {clean_path} from {peer_ip}:{peer_port}; wake triggered")
+                    return
+
+                if method == "GET" and path.split("?", 1)[0] == "/cert-hash" and self.idle.wt_cert_sha256:
+                    payload: dict[str, object] = {"sha256_base64": self.idle.wt_cert_sha256}
+                    if self.idle.wt_cert_not_after is not None:
+                        now = datetime.datetime.now(datetime.timezone.utc)
+                        payload["not_after"] = self.idle.wt_cert_not_after.isoformat()
+                        payload["remaining_seconds"] = max(0, int((self.idle.wt_cert_not_after - now).total_seconds()))
+                    self._send_http_response(event.stream_id, 200, "application/json", json.dumps(payload).encode("utf-8"))
+                    return
+
+                self._send_http_response(event.stream_id, 404, "text/plain", b"Not Found")
+                return
+
+            if isinstance(event, DataReceived):
+                if event.stream_ended:
+                    self._sessions.discard(event.stream_id)
+                return
+
+            if isinstance(event, DatagramReceived):
+                if event.stream_id not in self._sessions or not event.data:
+                    return
+                peer_addr = self._peer_addr()
+                reply = self.idle.handle_udp_packet(event.data, peer_addr, via_wt=True)
+                if reply and not self.idle.shutting_down:
+                    self._h3.send_datagram(event.stream_id, reply)
+                    self.transmit()
+
+    class IdleQuicDemuxServer(QuicServer):
+        """Single-socket UDP demux: classic JKA OOB + ASE disconnect pings + QUIC/HTTP/3 WebTransport."""
+
+        def __init__(self, *, idle: "IdleResponder", max_conns: int = 64, **kwargs):
+            super().__init__(**kwargs)
+            self.idle = idle
+            self.max_conns = max_conns
+
+        def active_connection_count(self) -> int:
+            return len(set(self._protocols.values()))
+
+        def close_all_connections(self, reason: str = "server awake") -> None:
+            for proto in list(set(self._protocols.values())):
+                try:
+                    proto._quic.close(error_code=0x00, reason_phrase=reason)
+                    proto.transmit()
+                except Exception:
+                    pass
+
+        def datagram_received(self, data: bytes | str, addr) -> None:
+            if self.idle.shutting_down or not data:
+                return
+            if isinstance(data, str):
+                data = data.encode("latin1")
+            transport = self._transport
+            if transport is None:
+                return
+
+            # 1. Classic JKA OOB packets (\xff\xff\xff\xff...) -> fast direct reply
+            if data.startswith(OOB_PREFIX):
+                try:
+                    reply = self.idle.handle_udp_packet(data, addr, via_wt=False)
+                    if reply and not self.idle.shutting_down:
+                        transport.sendto(reply, addr)
+                except Exception as e:
+                    log(f"UDP OOB handler error: {e}")
+                return
+
+            # 2. QUIC Long Header (v1/v2 Initial, 0-RTT, Handshake, Retry)
+            if is_quic_long_header(data):
+                if is_quic_initial_packet(data):
+                    ip = addr[0]
+                    if self.active_connection_count() >= self.max_conns or not self.idle.quic_limiter.allow(ip):
+                        self.idle.stats["dropped_ratelimit"] += 1
+                        return
+                    self.idle.stats["wt_handshakes"] += 1
+                try:
+                    super().datagram_received(data, addr)
+                except Exception as e:
+                    log(f"QUIC long-header error: {e}")
+                return
+
+            # 3. QUIC Short Header (1-RTT) matching an active server CID
+            cid_len = self._configuration.connection_id_length
+            if (data[0] & 0xC0) == 0x40 and len(data) > 1 + cid_len and data[1:1 + cid_len] in self._protocols:
+                try:
+                    super().datagram_received(data, addr)
+                except Exception as e:
+                    log(f"QUIC short-header error: {e}")
+                return
+
+            # 4. Unrecognized non-OOB packet (e.g. All-Seeing Eye "ping") -> 14B disconnect
+            try:
+                reply = self.idle.handle_non_oob_ping(data, addr)
+                if reply and not self.idle.shutting_down:
+                    transport.sendto(reply, addr)
+            except Exception as e:
+                log(f"UDP non-OOB handler error: {e}")
+
 
 def fly_api_request(method: str, path: str, body=None, timeout: float = 15.0):
     token = os.environ.get("FLY_API_TOKEN", "").strip()
@@ -583,8 +992,24 @@ class IdleResponder:
         self.default_map = os.environ.get("JKA_DEFAULT_MAP", "mp/ctf_kejim").strip() or "mp/ctf_kejim"
         self.rcon_password = os.environ.get("JKA_RCON_PASSWORD", "").strip()
         self.udp_port = UDP_PORT
+        self.bound_udp_port = 0
+        self.net_ip = os.environ.get("JKA_NET_IP", "").strip()
         self.control_port = CONTROL_PORT
         self.enable_heartbeats = os.environ.get("IDLE_HEARTBEATS", "1").strip() != "0"
+        self.wt_requested = os.environ.get("IDLE_WT_ENABLED", "1").strip() != "0"
+        self.wt_public_ip = os.environ.get("WT_PUBLIC_IP", "109.105.217.46").strip()
+        self.wt_cert_dir = os.environ.get("IDLE_WT_CERT_DIR", "").strip() or os.path.join(
+            tempfile.gettempdir(), f"idle_wt_{os.getpid()}"
+        )
+        self.wt_enabled = False
+        self.wt_cert_sha256 = ""
+        self.wt_cert_not_after: datetime.datetime | None = None
+        self.wt_cert_source = ""
+        self._wt_cert_lock = threading.Lock()
+        self._quic_config = None
+        self._quic_server = None
+        self._udp_transport = None
+        self._async_loop: asyncio.AbstractEventLoop | None = None
 
         self.state_lock = threading.Lock()
         self.state = build_default_idle_state(
@@ -602,10 +1027,13 @@ class IdleResponder:
         self.udp_sock: socket.socket | None = None
         self.limiter = LeakyBucketLimiter(per_ip_burst=15.0, per_ip_rate=8.0, global_burst=150.0, global_rate=100.0)
         self.disconnect_limiter = LeakyBucketLimiter(per_ip_burst=20.0, per_ip_rate=10.0, global_burst=200.0, global_rate=150.0)
+        self.quic_limiter = LeakyBucketLimiter(per_ip_burst=20.0, per_ip_rate=10.0, global_burst=100.0, global_rate=50.0)
         self.stats = {
             "getstatus": 0,
             "getinfo": 0,
             "disconnect_pings": 0,
+            "wt_handshakes": 0,
+            "wt_connects": 0,
             "wake_triggers": 0,
             "dropped_ratelimit": 0,
             "heartbeats_sent": 0,
@@ -616,6 +1044,29 @@ class IdleResponder:
         self._recent_non_oob: list[str] = []
         self.r2 = R2LiteClient()
         self.geo = GeoRegionResolver()
+
+    def refresh_wt_cert(self, reason: str = "init") -> tuple[str, str] | None:
+        if not (HAS_AIOQUIC and self.wt_requested):
+            return None
+        with self._wt_cert_lock:
+            try:
+                cert_path, key_path, sha256_b64, not_after, source = ensure_wt_cert(
+                    self.r2, self.wt_cert_dir, public_ip=self.wt_public_ip
+                )
+            except Exception as e:
+                log(f"[WT] Failed to prepare certificate ({reason}): {e}")
+                return None
+            changed = sha256_b64 != self.wt_cert_sha256
+            self.wt_cert_sha256 = sha256_b64
+            self.wt_cert_not_after = not_after
+            self.wt_cert_source = source
+            rem_days = (not_after - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 86400.0
+            if changed or reason == "init":
+                log(f"[WT] Loaded ECDSA cert ({source}, {reason}): sha256={sha256_b64} ({rem_days:.1f}d left)")
+            if changed and self._quic_config is not None and self._async_loop is not None and self._async_loop.is_running():
+                cfg = self._quic_config
+                self._async_loop.call_soon_threadsafe(cfg.load_cert_chain, cert_path, key_path)
+            return cert_path, key_path
 
     def load_state_from_r2(self) -> None:
         if not self.r2.enabled:
@@ -718,7 +1169,7 @@ class IdleResponder:
         return OOB_PREFIX + f"infoResponse\n{infostr}".encode("latin1", errors="replace")
 
     def resolve_udp_ip(self) -> str:
-        forced = os.environ.get("JKA_NET_IP", "").strip()
+        forced = os.environ.get("JKA_NET_IP", "").strip() or self.net_ip
         if forced:
             return forced
         try:
@@ -733,8 +1184,21 @@ class IdleResponder:
             return False
         return hmac.compare_digest(supplied.encode("utf-8"), self.rcon_password.encode("utf-8"))
 
-    def handle_udp_packet(self, data: bytes, addr: tuple[str, int]) -> bytes | None:
-        """Process one incoming UDP datagram. Returns reply bytes (if any) and triggers wake when appropriate."""
+    def handle_non_oob_ping(self, data: bytes, addr: tuple[str, int]) -> bytes | None:
+        """Match OpenJK SV_PacketEvent() line 1059: reply 14B \\xff\\xff\\xff\\xffdisconnect to non-OOB probes (e.g. ASE ping)."""
+        ip = addr[0]
+        sig = f"{len(data)}:{data[:16].hex()}"
+        if sig not in self._recent_non_oob:
+            self._recent_non_oob = (self._recent_non_oob + [sig])[-10:]
+        if not self.disconnect_limiter.allow(ip):
+            self.stats["dropped_ratelimit"] += 1
+            self.stats["non_oob_ignored"] += 1
+            return None
+        self.stats["disconnect_pings"] += 1
+        return OOB_PREFIX + b"disconnect"
+
+    def handle_udp_packet(self, data: bytes, addr: tuple[str, int], via_wt: bool = False) -> bytes | None:
+        """Process one incoming UDP (or WebTransport) datagram. Returns reply bytes (if any) and triggers wake."""
         if not data:
             return None
         ip = addr[0]
@@ -779,23 +1243,11 @@ class IdleResponder:
                 self._recent_unknown_oob = (self._recent_unknown_oob + [cmd[:32]])[-10:]
             return None
 
-        if is_quic_initial_packet(data):
+        if not via_wt and is_quic_initial_packet(data):
             self.trigger_wake(reason="quic-initial", peer=f"{ip}:{addr[1]}")
             return None
 
-        # Match OpenJK SV_PacketEvent() line 1059: any unrecognized non-OOB packet gets a tiny 14B
-        # out-of-band "disconnect" reply. Classic server browsers (notably Yahoo All-Seeing Eye)
-        # ping Quake 3 / JKA servers by sending a small non-OOB probe (e.g. "ping") and measuring
-        # RTT to \xff\xff\xff\xffdisconnect!
-        sig = f"{len(data)}:{data[:16].hex()}"
-        if sig not in self._recent_non_oob:
-            self._recent_non_oob = (self._recent_non_oob + [sig])[-10:]
-        if not self.disconnect_limiter.allow(ip):
-            self.stats["dropped_ratelimit"] += 1
-            self.stats["non_oob_ignored"] += 1
-            return None
-        self.stats["disconnect_pings"] += 1
-        return OOB_PREFIX + b"disconnect"
+        return self.handle_non_oob_ping(data, addr)
 
     def trigger_wake(self, reason: str, peer: str = "", target_region: str = "") -> bool:
         with self.wake_lock:
@@ -894,13 +1346,56 @@ class IdleResponder:
             with self.wake_lock:
                 self.waking = False
 
-    def _self_stop(self) -> None:
-        self.shutting_down = True
+    def send_udp(self, pkt: bytes, addr: tuple[str, int]) -> bool:
+        loop = self._async_loop
+        transport = self._udp_transport
+        if loop is not None and transport is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(transport.sendto, pkt, addr)
+                return True
+            except RuntimeError:
+                return False
+        sock = self.udp_sock
+        if sock is not None:
+            sock.sendto(pkt, addr)
+            return True
+        return False
+
+    def close_udp(self, close_reason: str = "server awake") -> None:
+        loop = self._async_loop
+        qserver = self._quic_server
+        transport = self._udp_transport
+        if loop is not None and loop.is_running():
+            done = threading.Event()
+
+            def _graceful_close() -> None:
+                if qserver is not None:
+                    qserver.close_all_connections(reason=close_reason)
+                loop.call_later(0.06, _finish_close)
+
+            def _finish_close() -> None:
+                if transport is not None:
+                    try:
+                        transport.close()
+                    except Exception:
+                        pass
+                loop.stop()
+                done.set()
+
+            try:
+                loop.call_soon_threadsafe(_graceful_close)
+                done.wait(timeout=0.4)
+            except RuntimeError:
+                pass
         if self.udp_sock is not None:
             try:
                 self.udp_sock.close()
             except OSError:
                 pass
+
+    def _self_stop(self) -> None:
+        self.shutting_down = True
+        self.close_udp(close_reason="server awake")
         app = os.environ.get("FLY_APP_NAME", "").strip()
         my_id = os.environ.get("FLY_MACHINE_ID", "").strip()
         if app and my_id and os.environ.get("FLY_API_TOKEN", "").strip():
@@ -932,19 +1427,20 @@ class IdleResponder:
             log(f"[self-heal] Check note: {e}")
 
     def _heartbeat_loop(self) -> None:
-        if not self.enable_heartbeats:
-            return
         pkt = OOB_PREFIX + f"heartbeat {HEARTBEAT_GAME}\n".encode("ascii")
         # Initial short wait so UDP socket is bound
         time.sleep(2.0)
         while not self.shutting_down:
-            sock = self.udp_sock
-            if sock is not None and not self.waking:
+            if self.wt_enabled and self.wt_cert_not_after is not None:
+                rem_s = (self.wt_cert_not_after - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                if rem_s < WT_CERT_MIN_REMAINING_S:
+                    self.refresh_wt_cert(reason="expiry")
+            if self.enable_heartbeats and self.ready and not self.waking:
                 for host, port in DEFAULT_MASTERS:
                     try:
                         ip = socket.gethostbyname(host)
-                        sock.sendto(pkt, (ip, port))
-                        self.stats["heartbeats_sent"] += 1
+                        if self.send_udp(pkt, (ip, port)):
+                            self.stats["heartbeats_sent"] += 1
                     except Exception as e:
                         log(f"[heartbeat] {host}:{port} note: {e}")
                 log(f"[heartbeat] Sent '{HEARTBEAT_GAME}' to {len(DEFAULT_MASTERS)} master server(s)")
@@ -954,15 +1450,93 @@ class IdleResponder:
                     return
                 time.sleep(1.0)
 
+    def _udp_loop_quic(self, bind_ip: str, cert_path: str, key_path: str) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        def _quiet_udp_err(l: asyncio.AbstractEventLoop, context: dict) -> None:
+            exc = context.get("exception")
+            if isinstance(exc, (ConnectionError, OSError)):
+                return
+            l.default_exception_handler(context)
+
+        loop.set_exception_handler(_quiet_udp_err)
+        self._async_loop = loop
+
+        cfg = QuicConfiguration(
+            is_client=False,
+            alpn_protocols=H3_ALPN,
+            max_datagram_frame_size=65536,
+            idle_timeout=30.0,
+        )
+        cfg.load_cert_chain(cert_path, key_path)
+        self._quic_config = cfg
+
+        async def _start() -> tuple[asyncio.DatagramTransport, IdleQuicDemuxServer]:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((bind_ip, self.udp_port))
+            sock.setblocking(False)
+            return await loop.create_datagram_endpoint(
+                lambda: IdleQuicDemuxServer(
+                    idle=self,
+                    configuration=cfg,
+                    create_protocol=lambda *a, **kw: IdleWebTransportProtocol(*a, idle=self, **kw),
+                ),
+                sock=sock,
+            )
+
+        try:
+            transport, protocol = loop.run_until_complete(_start())
+            self._udp_transport = transport
+            self._quic_server = protocol
+            sockname = transport.get_extra_info("sockname")
+            if sockname:
+                self.bound_udp_port = int(sockname[1])
+            self.wt_enabled = True
+            self.ready = True
+            log(
+                f"Idle UDP+QUIC/WebTransport responder listening on {bind_ip}:{self.bound_udp_port or self.udp_port} "
+                f"(wake_region={self.state['wake_region']}, wt_cert={self.wt_cert_sha256[:12]}...)"
+            )
+            loop.run_forever()
+        finally:
+            try:
+                if self._udp_transport is not None:
+                    self._udp_transport.close()
+            except Exception:
+                pass
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            loop.close()
+
     def _udp_loop(self) -> None:
         bind_ip = self.resolve_udp_ip()
+        cert_pair = self.refresh_wt_cert(reason="init")
+        if cert_pair is not None:
+            cert_path, key_path = cert_pair
+            try:
+                self._udp_loop_quic(bind_ip, cert_path, key_path)
+                return
+            except Exception as e:
+                if self.shutting_down:
+                    return
+                log(f"[WT] QUIC demux startup failed ({e}); falling back to raw UDP responder")
+
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((bind_ip, self.udp_port))
         sock.setblocking(False)
         self.udp_sock = sock
+        self.bound_udp_port = int(sock.getsockname()[1])
         self.ready = True
-        log(f"Idle UDP responder listening on {bind_ip}:{self.udp_port} (wake_region={self.state['wake_region']})")
+        log(f"Idle UDP responder listening on {bind_ip}:{self.bound_udp_port} (wake_region={self.state['wake_region']})")
 
         while not self.shutting_down:
             try:
@@ -1032,6 +1606,11 @@ def make_handler(idle: IdleResponder):
                     "waking": idle.waking,
                     "wake_region": wake_reg,
                     "geoip_db_loaded": idle.geo._mmdb is not None,
+                    "wt_enabled": idle.wt_enabled,
+                    "wt_cert_sha256": idle.wt_cert_sha256,
+                    "wt_cert_source": idle.wt_cert_source,
+                    "wt_cert_not_after": idle.wt_cert_not_after.isoformat() if idle.wt_cert_not_after else "",
+                    "wt_active_conns": idle._quic_server.active_connection_count() if idle._quic_server else 0,
                     "mapname": mapname,
                     "hostname": hostname,
                     "stats": dict(idle.stats),
@@ -1068,6 +1647,13 @@ def make_handler(idle: IdleResponder):
                 try:
                     payload = json.loads(raw.decode("utf-8")) if raw else {}
                     idle.apply_state_update(payload, source="handoff")
+                    if idle.wt_enabled:
+                        threading.Thread(
+                            target=idle.refresh_wt_cert,
+                            kwargs={"reason": "handoff"},
+                            name="idle-wt-cert-refresh",
+                            daemon=True,
+                        ).start()
                     self._send_reply(200, b"ok")
                 except Exception as e:
                     self._send_reply(400, str(e))
@@ -1092,11 +1678,7 @@ def main():
     def on_signal(signum, _frame):
         log(f"Received signal {signum}, exiting...")
         idle.shutting_down = True
-        if idle.udp_sock is not None:
-            try:
-                idle.udp_sock.close()
-            except OSError:
-                pass
+        idle.close_udp(close_reason="shutdown")
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, on_signal)

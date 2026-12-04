@@ -1,17 +1,25 @@
+FROM python:3.11-slim-bookworm AS pydeps
+
+RUN pip install --no-cache-dir --only-binary=:all: --target=/pydeps aioquic
+
 FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-maxminddb ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=pydeps /pydeps /app/.pydeps
 COPY idle_responder.py /app/idle_responder.py
 COPY GeoLite2-Country.mmdb /app/GeoLite2-Country.mmdb
 RUN chmod +x /app/idle_responder.py
 
-ENV JKA_UDP_PORT=29070 \
+ENV PYTHONPATH=/app/.pydeps \
+    JKA_UDP_PORT=29070 \
     MIGRATE_CONTROL_PORT=29071 \
     JKA_SERVER_NAME="^5Hyper^4space" \
     JKA_DEFAULT_MAP=mp/ctf_kejim \
+    WT_PUBLIC_IP=109.105.217.46 \
+    IDLE_WT_ENABLED=1 \
     IDLE_DEFAULT_WAKE_REGION=ewr \
     IDLE_GEOIP_DB=/app/GeoLite2-Country.mmdb \
     IDLE_HEARTBEAT_INTERVAL=300

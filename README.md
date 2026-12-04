@@ -15,17 +15,18 @@ Only **one** Fly Machine runs at any given time behind the Anycast UDP IP (`109.
   - Automatically sleeps after `IDLE_SLEEP_SECONDS` (default 600s) with 0 human players (`elo BOT` ignored), flushing DB/logs/`config/idle_state.json` to R2 and handing off to the idle responder.
 
 - **Idle UDP Responder (`Dockerfile.idle` + `idle_responder.py`, `shared-cpu-1x`, 256 MB, `metadata.jka_role="idle"`):**
-  - Keeps the server visible and pingable while game VMs are stopped (~$2.19/mo compute).
+  - Keeps the server visible, pingable, and WebTransport-discoverable while game VMs are stopped (~$2.19/mo compute).
   - Answers `getinfo`, `getstatus` (with OpenJK `MSG_ReadStringLine` / `Cmd_TokenizeString` / `MAX_INFO_STRING` parity), and non-OOB `\xff\xff\xff\xffdisconnect` ping probes (e.g. All-Seeing Eye) with per-IP leaky-bucket rate limits.
+  - Terminates single-socket QUIC/HTTP/3 (`aioquic`) on UDP `29070` using the shared game-server ECDSA cert from R2 (`config/wt_cert.pem` + `config/wt_key.pem`, auto-rotating back to R2 if near 14-day expiry) so `wt_probe.py` detects `webtransportSupported=true` and the exact `certHashBase64` without waking the game server.
   - Sends `heartbeat QuakeArena-1` to JKA master servers every 5 minutes.
-  - Automatically wakes the geographically closest game VM (two-tier GeoIP: fast `ip-api.com` city lookup + bundled offline `GeoLite2-Country.mmdb` Haversine fallback) on `getchallenge`, QUIC v1/v2 Initial (`>= 1200 B`), authorized `rcon`, or 6PN `POST /wake`, then stops itself once the woken VM reports `map_ready=True`.
+  - Automatically wakes the geographically closest game VM (two-tier GeoIP: fast `ip-api.com` city lookup + bundled offline `GeoLite2-Country.mmdb` Haversine fallback) on `getchallenge`, HTTP/3 WebTransport `CONNECT /jk/...` (accepting `200 OK` and cleanly closing the QUIC connection once `map_ready=True` so `play.js` transparently redials with the same cert hash), authorized `rcon`, or 6PN `POST /wake`.
 
 ## Layout
 
 - `migrate_daemon.py` — Game VM supervisor, live migration coordinator, R2 sync, idle-sleep handoff.
 - `idle_responder.py` — Lightweight idle UDP responder and geo-aware wake controller.
 - `Dockerfile` — Game VM container image (expects `openjkded.i386` and `jampgamei386.so` in repo root at build time).
-- `Dockerfile.idle` — Minimal 49 MB idle responder image (bundles `idle_responder.py` + `GeoLite2-Country.mmdb`).
+- `Dockerfile.idle` — Minimal multi-stage idle responder image (bundles `idle_responder.py`, `aioquic`, and `GeoLite2-Country.mmdb`).
 - `Dockerfile.assets` — Base image bundling i386 runtime libs and `assets0-3.pk3`.
 - `fly.toml` — Fly.io app & game VM configuration (`jka-udp-test-dp26`).
 - `config/` — Secret-free JKA server configs (`server.cfg`, `125hzfull.cfg`, `125hz.cfg`, `30hz.cfg`).

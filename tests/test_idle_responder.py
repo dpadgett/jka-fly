@@ -312,6 +312,153 @@ def main():
         idle_srv.shutdown()
         sup_health_srv.shutdown()
 
+    # 7. Single-socket QUIC/HTTP/3 WebTransport probe + CONNECT wake + R2 cert reuse/rotation
+    if ir.HAS_AIOQUIC:
+        import asyncio
+        import ssl
+        from aioquic.asyncio import connect as quic_connect
+        from aioquic.asyncio.protocol import QuicConnectionProtocol
+        from aioquic.h3.connection import H3_ALPN, H3Connection
+        from aioquic.h3.events import DatagramReceived as H3DatagramReceived, HeadersReceived as H3HeadersReceived
+        from aioquic.quic.configuration import QuicConfiguration
+        from aioquic.quic.events import ConnectionTerminated
+
+        with tempfile.TemporaryDirectory(prefix="idle_wt_e2e_") as tmp_wt:
+            r2_wt = MockR2()
+            # Pre-seed R2 with a shared ECDSA cert (simulating game server's config/wt_cert.pem)
+            seed_cert, seed_key, seed_hash, _ = ir.generate_wt_cert_pem(public_ip="127.0.0.1", cert_days=13.0)
+            r2_wt.objects[ir.WT_CERT_R2_KEY] = seed_cert
+            r2_wt.objects[ir.WT_KEY_R2_KEY] = seed_key
+
+            wt_wakes = []
+            with mock.patch.dict(
+                os.environ,
+                {"JKA_NET_IP": "127.0.0.1", "IDLE_HEARTBEATS": "0", "IDLE_WT_CERT_DIR": tmp_wt},
+                clear=False,
+            ):
+                idle_wt = ir.IdleResponder()
+            idle_wt.udp_port = 0
+            idle_wt.r2 = r2_wt
+            idle_wt.trigger_wake = lambda reason, peer="", target_region="": (wt_wakes.append((reason, peer)) or True)
+
+            t_udp = threading.Thread(target=idle_wt._udp_loop, daemon=True)
+            t_udp.start()
+            deadline = time.monotonic() + 5.0
+            while (not idle_wt.ready or idle_wt.bound_udp_port == 0) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert idle_wt.ready and idle_wt.wt_enabled and idle_wt.bound_udp_port > 0
+            assert idle_wt.wt_cert_sha256 == seed_hash and idle_wt.wt_cert_source == "r2"
+            port = idle_wt.bound_udp_port
+
+            try:
+                # 7a. Classic JKA OOB + ASE disconnect ping still work on the same QUIC-enabled UDP socket!
+                s_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s_udp.settimeout(2.0)
+                s_udp.sendto(b"\xff\xff\xff\xffgetinfo z9", ("127.0.0.1", port))
+                assert s_udp.recvfrom(4096)[0].startswith(b"\xff\xff\xff\xffinfoResponse\n")
+                s_udp.sendto(b"\xff\xff\xff\xff\x02getstatus\n", ("127.0.0.1", port))
+                assert s_udp.recvfrom(4096)[0].startswith(b"\xff\xff\xff\xffstatusResponse\n")
+                s_udp.sendto(b"ping", ("127.0.0.1", port))
+                assert s_udp.recvfrom(4096)[0] == b"\xff\xff\xff\xffdisconnect"
+                s_udp.close()
+                assert wt_wakes == [], f"OOB/ASE probes must not wake: {wt_wakes}"
+
+                # 7b. 1-RTT QUIC/H3 probe (exact wt_probe.py handshake) detects WebTransport + shared R2 cert hash WITHOUT waking!
+                class ProbeClient(QuicConnectionProtocol):
+                    def __init__(self, *a, **kw):
+                        super().__init__(*a, **kw)
+                        self._h3 = H3Connection(self._quic, enable_webtransport=True)
+                        self.settings_ev = asyncio.Event()
+                        self.settings = {}
+                        self.headers_ev = asyncio.Event()
+                        self.resp_status = ""
+                        self.dgram_q: asyncio.Queue[bytes] = asyncio.Queue()
+                        self.closed_ev = asyncio.Event()
+
+                    def quic_event_received(self, event):
+                        if isinstance(event, ConnectionTerminated):
+                            self.closed_ev.set()
+                            return
+                        for ev in self._h3.handle_event(event):
+                            if isinstance(ev, H3HeadersReceived):
+                                hdrs = {k.lower(): v for k, v in ev.headers}
+                                self.resp_status = hdrs.get(b":status", b"").decode()
+                                self.headers_ev.set()
+                            elif isinstance(ev, H3DatagramReceived):
+                                self.dgram_q.put_nowait(ev.data)
+                        rs = getattr(self._h3, "_received_settings", None)
+                        if rs is not None:
+                            self.settings = dict(rs)
+                            self.settings_ev.set()
+
+                async def run_wt_checks():
+                    cfg = QuicConfiguration(
+                        is_client=True,
+                        alpn_protocols=H3_ALPN,
+                        verify_mode=ssl.CERT_NONE,
+                        max_datagram_frame_size=65536,
+                    )
+                    # Probe-only (disconnects before CONNECT, just like wt_probe.py)
+                    async with quic_connect("127.0.0.1", port, configuration=cfg, create_protocol=ProbeClient) as cli:
+                        await asyncio.wait_for(cli.settings_ev.wait(), timeout=2.0)
+                        assert cli._quic.tls.alpn_negotiated == "h3"
+                        assert cli.settings.get(0x2B603742, 0) >= 1, f"missing ENABLE_WEBTRANSPORT: {cli.settings}"
+                        assert cli.settings.get(0xC671706A, 0) >= 1, f"missing WEBTRANSPORT_MAX_SESSIONS: {cli.settings}"
+                        leaf = cli._quic.tls._peer_certificate
+                        from cryptography.hazmat.primitives import serialization as _ser
+                        import base64 as _b64, hashlib as _hl
+                        got_hash = _b64.b64encode(_hl.sha256(leaf.public_bytes(_ser.Encoding.DER)).digest()).decode()
+                        assert got_hash == seed_hash, f"cert hash mismatch: {got_hash} != {seed_hash}"
+
+                    assert wt_wakes == [], f"wt_probe handshake must NOT trigger wake! got {wt_wakes}"
+
+                    # Browser CONNECT /jk/29070 -> 200 OK, triggers wake, answers getinfo datagram, and receives clean close!
+                    async with quic_connect("127.0.0.1", port, configuration=cfg, create_protocol=ProbeClient) as cli:
+                        await asyncio.wait_for(cli.settings_ev.wait(), timeout=2.0)
+                        sid = cli._quic.get_next_available_stream_id()
+                        cli._h3.send_headers(
+                            stream_id=sid,
+                            headers=[
+                                (b":method", b"CONNECT"),
+                                (b":scheme", b"https"),
+                                (b":authority", f"127.0.0.1:{port}".encode()),
+                                (b":path", b"/jk/29070"),
+                                (b":protocol", b"webtransport"),
+                            ],
+                            end_stream=False,
+                        )
+                        cli.transmit()
+                        await asyncio.wait_for(cli.headers_ev.wait(), timeout=2.0)
+                        assert cli.resp_status == "200", f"expected 200, got {cli.resp_status!r}"
+                        assert len(wt_wakes) == 1 and wt_wakes[0][0] == "webtransport-connect"
+
+                        cli._h3.send_datagram(sid, b"\xff\xff\xff\xffgetinfo wt1")
+                        cli.transmit()
+                        dg = await asyncio.wait_for(cli.dgram_q.get(), timeout=2.0)
+                        assert dg.startswith(b"\xff\xff\xff\xffinfoResponse\n") and b"\\challenge\\wt1" in dg
+
+                        # Graceful handoff close wakes up play.js redial immediately
+                        idle_wt.shutting_down = True
+                        idle_wt.close_udp(close_reason="server awake")
+                        await asyncio.wait_for(cli.closed_ev.wait(), timeout=2.0)
+
+                asyncio.run(run_wt_checks())
+            finally:
+                idle_wt.shutting_down = True
+                idle_wt.close_udp()
+                t_udp.join(timeout=2.0)
+
+            # 7c. Expired/corrupt R2 cert auto-rotates & syncs fresh 13d ECDSA cert back to R2
+            r2_rot = MockR2()
+            r2_rot.objects[ir.WT_CERT_R2_KEY] = b"not-a-valid-cert"
+            r2_rot.objects[ir.WT_KEY_R2_KEY] = b"not-a-valid-key"
+            _, _, new_hash, _, src = ir.ensure_wt_cert(r2_rot, tmp_wt, public_ip="127.0.0.1")
+            assert src == "generated" and len(new_hash) == 44
+            assert ir.validate_wt_cert_pem(r2_rot.objects[ir.WT_CERT_R2_KEY], r2_rot.objects[ir.WT_KEY_R2_KEY]) is not None
+        print("[PASS 7] Single-socket QUIC/H3 WebTransport probe (0 false wakes), CONNECT wake, OOB/ASE coexistence & R2 cert rotation")
+    else:
+        print("[SKIP 7] aioquic not installed in current Python env")
+
     print("\nALL IDLE RESPONDER + SLEEP/WAKE E2E TESTS PASSED!")
 
 
