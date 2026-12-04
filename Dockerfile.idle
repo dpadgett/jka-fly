@@ -1,0 +1,21 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 python3-maxminddb ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY idle_responder.py /app/idle_responder.py
+COPY GeoLite2-Country.mmdb /app/GeoLite2-Country.mmdb
+RUN chmod +x /app/idle_responder.py
+
+ENV JKA_UDP_PORT=29070 \
+    MIGRATE_CONTROL_PORT=29071 \
+    JKA_SERVER_NAME="^5Hyper^4space" \
+    JKA_DEFAULT_MAP=mp/ctf_kejim \
+    IDLE_DEFAULT_WAKE_REGION=ewr \
+    IDLE_GEOIP_DB=/app/GeoLite2-Country.mmdb \
+    IDLE_HEARTBEAT_INTERVAL=300
+
+EXPOSE 29070/udp 29071/tcp
+WORKDIR /app
+CMD ["python3", "-u", "/app/idle_responder.py"]

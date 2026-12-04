@@ -1,0 +1,27 @@
+app = "jka-udp-test-dp26"
+primary_region = "ewr"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[[services]]
+  protocol = "udp"
+  internal_port = 29070
+  auto_stop_machines = "off"
+  auto_start_machines = false
+
+  [[services.ports]]
+    port = 29070
+
+[[vm]]
+  memory = "2048mb"
+  cpu_kind = "performance"
+  cpus = 1
+
+[[mounts]]
+  source = "jka_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[[restart]]
+  policy = "never"

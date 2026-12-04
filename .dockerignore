@@ -1,0 +1,9 @@
+.git
+.gitignore
+README.md
+tests/
+__pycache__/
+*.py[cod]
+*.log
+secrets.cfg
+.env

@@ -1,0 +1,20 @@
+# Compiled OpenJK / base_enhanced binaries (staged locally before docker build)
+openjkded.i386
+jampgamei386.so
+
+# Game assets & runtime state
+*.pk3
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.dm_26
+*.log
+secrets.cfg
+.env
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
