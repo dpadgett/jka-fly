@@ -4,9 +4,9 @@ Fly.io deployment, live cross-region migration, R2 persistence, and idle auto-sl
 
 ## Architecture
 
-Only **one** Fly Machine runs at any given time behind the Anycast UDP IP (`109.105.217.46:29070`):
+Only **one** Fly Machine runs at any given time behind the Anycast UDP IP (`109.105.217.46:29075`):
 
-- **Game VMs (`Dockerfile` + `migrate_daemon.py`, `performance-1x`, 2048 MB, 1 GB persistent `/data` volume):**
+- **Game VMs (`Dockerfile` + `migrate_daemon.py`, `performance-1x`, 2048 MB, 10 GB persistent `/data` volume):**
   - Runs `openjkded.i386` (with embedded WebTransport/QUIC) + `jampgamei386.so`.
   - Orchestrates live zero-disconnect cross-region migration (`ewr` <-> `lhr`, triggered via `/callvote region` or `rcon migrate <region>`) over Fly 6PN private IPv6 (`:29071`).
   - Syncs `enhanced.db` via Cloudflare R2 cumulative page deltas (`JKD2`) with local `/data` persistent volume caching (0 B cold-boot skip when unchanged) and post-handover compaction.
@@ -17,7 +17,7 @@ Only **one** Fly Machine runs at any given time behind the Anycast UDP IP (`109.
 - **Idle UDP Responder (`Dockerfile.idle` + `idle_responder.py`, `shared-cpu-1x`, 256 MB, `metadata.jka_role="idle"`):**
   - Keeps the server visible, pingable, and WebTransport-discoverable while game VMs are stopped (~$2.19/mo compute).
   - Answers `getinfo`, `getstatus` (with OpenJK `MSG_ReadStringLine` / `Cmd_TokenizeString` / `MAX_INFO_STRING` parity), and non-OOB `\xff\xff\xff\xffdisconnect` ping probes (e.g. All-Seeing Eye) with per-IP leaky-bucket rate limits.
-  - Terminates single-socket QUIC/HTTP/3 (`aioquic`) on UDP `29070` using the shared game-server ECDSA cert from R2 (`config/wt_cert.pem` + `config/wt_key.pem`, auto-rotating back to R2 if near 14-day expiry) so `wt_probe.py` detects `webtransportSupported=true` and the exact `certHashBase64` without waking the game server.
+  - Terminates single-socket QUIC/HTTP/3 (`aioquic`) on UDP `29075` using the shared game-server ECDSA cert from R2 (`config/wt_cert.pem` + `config/wt_key.pem`, auto-rotating back to R2 if near 14-day expiry) so `wt_probe.py` detects `webtransportSupported=true` and the exact `certHashBase64` without waking the game server.
   - Sends `heartbeat QuakeArena-1` to JKA master servers every 5 minutes.
   - Automatically wakes the geographically closest game VM (two-tier GeoIP: fast `ip-api.com` city lookup + bundled offline `GeoLite2-Country.mmdb` Haversine fallback) on `getchallenge`, HTTP/3 WebTransport `CONNECT /jk/...` (accepting `200 OK` and cleanly closing the QUIC connection once `map_ready=True` so `play.js` transparently redials with the same cert hash), authorized `rcon`, or 6PN `POST /wake`.
 

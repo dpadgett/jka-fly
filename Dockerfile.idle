@@ -14,7 +14,7 @@ COPY GeoLite2-Country.mmdb /app/GeoLite2-Country.mmdb
 RUN chmod +x /app/idle_responder.py
 
 ENV PYTHONPATH=/app/.pydeps \
-    JKA_UDP_PORT=29070 \
+    JKA_UDP_PORT=29075 \
     MIGRATE_CONTROL_PORT=29071 \
     JKA_SERVER_NAME="^5Hyper^4space" \
     JKA_DEFAULT_MAP=mp/ctf_kejim \
@@ -24,6 +24,6 @@ ENV PYTHONPATH=/app/.pydeps \
     IDLE_GEOIP_DB=/app/GeoLite2-Country.mmdb \
     IDLE_HEARTBEAT_INTERVAL=300
 
-EXPOSE 29070/udp 29071/tcp
+EXPOSE 29075/udp 29071/tcp
 WORKDIR /app
 CMD ["python3", "-u", "/app/idle_responder.py"]

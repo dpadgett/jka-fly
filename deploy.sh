@@ -9,7 +9,7 @@ set -euo pipefail
 
 APP="${FLY_APP:-jka-udp-test-dp26}"
 SERVER_ADDR="${JKA_SERVER_ADDR:-109.105.217.46}"
-SERVER_PORT="${JKA_SERVER_PORT:-29070}"
+SERVER_PORT="${JKA_SERVER_PORT:-29075}"
 
 usage() {
   echo "Usage: $0 <image-tag> [--force] [--skip-build]"

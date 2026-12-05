@@ -6,12 +6,12 @@ primary_region = "ewr"
 
 [[services]]
   protocol = "udp"
-  internal_port = 29070
+  internal_port = 29075
   auto_stop_machines = "off"
   auto_start_machines = false
 
   [[services.ports]]
-    port = 29070
+    port = 29075
 
 [[vm]]
   memory = "2048mb"

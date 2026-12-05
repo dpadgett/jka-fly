@@ -822,7 +822,7 @@ class OpenJKSupervisor:
         self.webhook_token = os.environ.get("JKA_WEBHOOK_TOKEN", "")
         self.server_name = os.environ.get("JKA_SERVER_NAME", "^5Hyper^4space").strip() or "^5Hyper^4space"
         self.default_map = os.environ.get("JKA_DEFAULT_MAP", "mp/ctf_kejim")
-        self.udp_port = int(os.environ.get("JKA_UDP_PORT", "29070"))
+        self.udp_port = int(os.environ.get("JKA_UDP_PORT", "29075"))
         self.proc = None
         self.standby = False
         self.engine_ready = threading.Event()

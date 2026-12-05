@@ -13,12 +13,12 @@ ENV JKA_BASEPATH=/jka \
     JKA_ENGINE_BIN=/jka/openjkded.i386 \
     JKA_DEFAULT_MAP=mp/ctf_kejim \
     JKA_SERVER_NAME="^5Hyper^4space" \
-    JKA_UDP_PORT=29070 \
+    JKA_UDP_PORT=29075 \
     WT_ENABLED=1 \
     WT_PUBLIC_IP=109.105.217.46 \
     WT_MAX_MTU=1280 \
     MIGRATE_CONTROL_PORT=29071
 
-EXPOSE 29070/udp 29071/tcp
+EXPOSE 29075/udp 29071/tcp
 WORKDIR /jka
 CMD ["python3", "-u", "/app/migrate_daemon.py"]

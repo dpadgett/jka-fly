@@ -3,7 +3,7 @@
 Tiny (~25 MB RSS) idle UDP responder for Hyperspace JKA on Fly.io (shared-cpu-1x, 256 MB).
 
 While the performance-1x game servers (ewr/lhr) are stopped ($0 compute):
-- Answers classic Q3/JKA `getinfo` and `getstatus` on 109.105.217.46:29070 without waking
+- Answers classic Q3/JKA `getinfo` and `getstatus` on 109.105.217.46:29075 without waking
   the game server (keeps server browsers & trackers happy for ~$2.19/mo).
 - Sends `heartbeat QuakeArena-1` to public JKA master servers every 5 minutes so Hyperspace
   stays listed in public server browsers while asleep.
@@ -88,7 +88,7 @@ DEFAULT_MASTERS = (
 
 FLY_API = os.environ.get("FLY_API_URL", "https://api.machines.dev/v1").rstrip("/")
 CONTROL_PORT = int(os.environ.get("MIGRATE_CONTROL_PORT", "29071"))
-UDP_PORT = int(os.environ.get("JKA_UDP_PORT", "29070"))
+UDP_PORT = int(os.environ.get("JKA_UDP_PORT", "29075"))
 _DEV_TOKEN = "jka-migrate-dev-token"
 MIGRATE_TOKEN = os.environ.get("MIGRATE_SHARED_SECRET", "").strip()
 if not MIGRATE_TOKEN:
@@ -1331,7 +1331,7 @@ class IdleResponder:
             else:
                 log(f"Game server {target_id} ({target_reg}) already {target_m.get('state')}; waiting for map_ready...")
 
-            # Poll 6PN /health until openjkded has bound UDP 29070 and loaded the map
+            # Poll 6PN /health until openjkded has bound UDP 29075 and loaded the map
             live = False
             while time.monotonic() - t0 < 50.0:
                 info = peer_health_check(target_ip, target_port, timeout=1.5)
