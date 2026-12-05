@@ -84,7 +84,7 @@ for m in json.loads(sys.stdin.read()):
     if meta.get("jka_role") == "idle":
         continue
     if m.get("state") in ("started", "starting"):
-        print(f"{m[\"id\"]}:{m.get(\"region\", \"?\")}")
+        print(m["id"] + ":" + m.get("region", "?"))
 ' <<< "$MACHINES_JSON")"
 
 STOPPED_GAME_IDS="$(python3 -c '
@@ -94,7 +94,7 @@ for m in json.loads(sys.stdin.read()):
     if meta.get("jka_role") == "idle":
         continue
     if m.get("state") not in ("started", "starting"):
-        print(f"{m[\"id\"]}:{m.get(\"region\", \"?\")}")
+        print(m["id"] + ":" + m.get("region", "?"))
 ' <<< "$MACHINES_JSON")"
 
 if [[ -n "$ACTIVE_GAME_IDS" && "$HUMANS" -gt 0 && "$FORCE" -eq 0 ]]; then
