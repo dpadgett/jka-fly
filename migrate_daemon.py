@@ -39,6 +39,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -73,6 +74,8 @@ LOG_FLUSH_INTERVAL_S = int(os.environ.get("R2_LOG_FLUSH_INTERVAL", "900"))
 LOG_MAX_BYTES = int(os.environ.get("R2_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 PENDING_DIR = os.environ.get("R2_PENDING_DIR", "/tmp/r2_pending")
 VOLUME_MIN_FREE_BYTES = int(os.environ.get("R2_VOLUME_MIN_FREE_MB", "150")) * 1024 * 1024
+CRASH_WINDOW_S = float(os.environ.get("CRASH_RESTART_WINDOW_S", "300"))
+CRASH_MAX_RESTARTS_WINDOW = int(os.environ.get("CRASH_MAX_RESTARTS", "4"))
 IMPORT_MAX_DEMO_TAIL_BYTES = int(os.environ.get("MIGRATE_IMPORT_MAX_DEMO_TAIL_BYTES", str(2 * 1024 * 1024)))
 PRESTAGE_JOIN_TIMEOUT_S = float(os.environ.get("MIGRATE_PRESTAGE_TIMEOUT", "10.0"))
 IDLE_STATE_R2_KEY = "config/idle_state.json"
@@ -767,6 +770,8 @@ class OpenJKSupervisor:
         self.migrating = threading.Lock()
         self.shutting_down = False
         self.stdin_lock = threading.Lock()
+        self._crash_lock = threading.Lock()
+        self._crash_timestamps: list[float] = []
 
         # Optional persistent NVMe volume (e.g. /data on Fly.io)
         data_dir_env = os.environ.get("JKA_DATA_DIR", "/data").strip()
@@ -778,7 +783,8 @@ class OpenJKSupervisor:
             if self.has_volume
             else self.engine_db_path
         )
-        self.db_tmp_dir = os.path.join(self.data_dir, ".tmp") if self.has_volume else self.homepath
+        # Keep temporary SQLite backup snapshots off /data so full demo storage never blocks R2 DB backups.
+        self.db_tmp_dir = os.path.join(self.homepath, ".db_tmp")
         self.r2_base_meta_path = os.path.join(self.data_dir, "r2_db_base.json") if self.has_volume else ""
         self.r2_base_hashes_path = os.path.join(self.data_dir, "r2_db_base.hashes") if self.has_volume else ""
         pending_env = os.environ.get("R2_PENDING_DIR", "").strip()
@@ -852,17 +858,20 @@ class OpenJKSupervisor:
                 os.unlink(self.engine_db_path)
             except OSError:
                 pass
-        # Clean leftover interrupted temp snapshots in /data/.tmp and aborted .staging files
-        try:
-            for fn in os.listdir(self.db_tmp_dir):
-                full = os.path.join(self.db_tmp_dir, fn)
-                if os.path.isfile(full):
-                    try:
-                        os.remove(full)
-                    except OSError:
-                        pass
-        except OSError:
-            pass
+        # Clean leftover interrupted temp snapshots in db_tmp_dir, legacy /data/.tmp, and aborted .staging files
+        for tmp_dir in (self.db_tmp_dir, os.path.join(self.data_dir, ".tmp")):
+            if not tmp_dir or not os.path.isdir(tmp_dir):
+                continue
+            try:
+                for fn in os.listdir(tmp_dir):
+                    full = os.path.join(tmp_dir, fn)
+                    if os.path.isfile(full):
+                        try:
+                            os.remove(full)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
         staging_dir = os.path.join(self.pending_dir, ".staging")
         if os.path.isdir(staging_dir):
             try:
@@ -2285,7 +2294,7 @@ class OpenJKSupervisor:
         finally:
             os.close(fd)
 
-    def start_engine(self, standby: bool) -> None:
+    def start_engine(self, standby: bool, sync_volume_db: bool = True) -> None:
         self.standby = standby
         os.makedirs(os.path.join(self.homepath, "base"), exist_ok=True)
         if self.wt_enabled:
@@ -2338,14 +2347,15 @@ class OpenJKSupervisor:
             "+sets", "sv_location", self.region,
         ]
         if not standby:
-            self._sync_volume_db_to_engine()
+            if sync_volume_db:
+                self._sync_volume_db_to_engine()
             cmd += ["+map", self.default_map]
 
         log(f"Starting OpenJK (standby={standby}): {' '.join(cmd)}")
         r_fd, w_fd = os.pipe()
         child_env = os.environ.copy()
         child_env["JKA_IPC_FD"] = str(w_fd)
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -2359,9 +2369,11 @@ class OpenJKSupervisor:
             pass_fds=(w_fd,),
         )
         os.close(w_fd)
-        self._ipc_reader = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace", buffering=1)
-        threading.Thread(target=self._read_ipc, daemon=True).start()
-        threading.Thread(target=self._read_stdout, daemon=True).start()
+        ipc_reader = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace", buffering=1)
+        self.proc = proc
+        self._ipc_reader = ipc_reader
+        threading.Thread(target=self._read_ipc, args=(ipc_reader,), daemon=True).start()
+        threading.Thread(target=self._read_stdout, args=(proc,), daemon=True).start()
         if not standby:
             threading.Thread(target=self.seed_initial_files_to_r2, daemon=True).start()
             threading.Thread(target=self._watch_cold_boot_map_ready, name="map-ready-watch", daemon=True).start()
@@ -2372,10 +2384,11 @@ class OpenJKSupervisor:
                 self.proc.stdin.write(command.rstrip("\n") + "\n")
                 self.proc.stdin.flush()
 
-    def _read_ipc(self) -> None:
+    def _read_ipc(self, ipc_reader=None) -> None:
         """Read authenticated engine control messages strictly from the private OS pipe FD."""
+        reader = ipc_reader or self._ipc_reader
         try:
-            for raw_line in self._ipc_reader:
+            for raw_line in reader:
                 line = raw_line.rstrip("\r\n")
                 if not line:
                     continue
@@ -2419,13 +2432,132 @@ class OpenJKSupervisor:
                     threading.Thread(target=self.handle_migrate_request, args=(meta,), daemon=True).start()
         finally:
             try:
-                self._ipc_reader.close()
+                reader.close()
             except OSError:
                 pass
 
-    def _read_stdout(self) -> None:
-        assert self.proc and self.proc.stdout
-        for raw_line in self.proc.stdout:
+    @staticmethod
+    def _check_sqlite_ok(path: str) -> bool:
+        if not path or not os.path.isfile(path) or os.path.getsize(path) <= 0:
+            return False
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            return bool(row and str(row[0]).lower() == "ok")
+        except Exception:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _failover_to_idle_on_crash(self) -> None:
+        """Best-effort wake the idle responder before exiting on a crash loop so the server isn't dark."""
+        app = os.environ.get("FLY_APP_NAME", "").strip()
+        if not app:
+            return
+        try:
+            idle_m = find_idle_machine()
+            if not idle_m:
+                log("[crash] No idle responder machine found for crash-loop failover")
+                return
+            idle_id = idle_m["id"]
+            if idle_m.get("state") not in ("started", "starting"):
+                log(f"[crash] Starting idle responder {idle_id} ({idle_m.get('region')}) for crash-loop failover...")
+                fly_api_request("POST", f"/apps/{app}/machines/{idle_id}/start", timeout=8.0)
+            idle_ip = idle_m.get("private_ip")
+            idle_port = int(idle_m.get("control_port", CONTROL_PORT))
+            if idle_ip:
+                peer_http = PeerHTTPClient(idle_ip, idle_port, default_timeout=3.0)
+                try:
+                    t0 = time.monotonic()
+                    while time.monotonic() - t0 < 15.0:
+                        try:
+                            st_code, body = peer_http.request("GET", "/health", timeout=1.5)
+                            if st_code == 200 and json.loads(body.decode("utf-8")).get("ready"):
+                                log(f"[crash] Idle responder {idle_id} is ready; safe to exit")
+                                return
+                        except Exception:
+                            pass
+                        time.sleep(0.2)
+                finally:
+                    peer_http.close()
+        except Exception as e:
+            log(f"[crash] Idle failover note: {e}")
+
+    def _handle_unexpected_engine_exit(self, proc, rc: int | None) -> None:
+        with self._crash_lock:
+            if self.shutting_down or proc is not self.proc:
+                return
+            if self.standby or self.migrating.locked():
+                log(f"[crash] openjkded exited during standby/migration (code={rc}); exiting daemon")
+                os._exit(rc if isinstance(rc, int) and rc > 0 else 1)
+
+            now = time.monotonic()
+            self._crash_timestamps = [t for t in self._crash_timestamps if (now - t) <= CRASH_WINDOW_S]
+            self._crash_timestamps.append(now)
+            n_recent = len(self._crash_timestamps)
+            log(f"[crash] openjkded exited unexpectedly (code={rc}, crash #{n_recent} in {int(CRASH_WINDOW_S)}s)")
+
+            # Flush crash log and stash/upload any closed/orphaned demos to reclaim /data space
+            self.append_console_log(f"daemon:{self.region}", f"openjkded crashed unexpectedly (code={rc})")
+            self.rotate_console_log(reason="crash", enqueue_r2=True)
+            if self.has_volume:
+                stashed_cnt, stashed_bytes = self._stash_local_demos_to_pending(
+                    enqueue_r2=True, reason="crash-recover"
+                )
+                if stashed_cnt:
+                    log(
+                        f"[crash] Stashed {stashed_cnt} demo(s) ({stashed_bytes}B) to pending R2 queue "
+                        f"and enforced volume headroom"
+                    )
+
+            # Preserve engine's working enhanced.db if it saved cleanly before exit (e.g. ShutdownGame)
+            engine_db_valid = self._check_sqlite_ok(self.engine_db_path)
+            if engine_db_valid:
+                try:
+                    os.makedirs(self.db_tmp_dir, exist_ok=True)
+                    crash_snap = os.path.join(self.db_tmp_dir, f"crash_db_{int(time.time() * 1000)}.sqlite")
+                    shutil.copyfile(self.engine_db_path, crash_snap)
+                    if self.r2.enabled:
+                        self._db_dirty_vs_r2 = True
+                        self.r2_queue.put(("db_compact", DB_R2_BASE_KEY, crash_snap, "crash-recover"))
+                    else:
+                        self._persist_local_db_file(crash_snap, move=True)
+                    log(f"[crash] Preserved valid working DB from {self.engine_db_path} for R2/volume sync")
+                except Exception as e:
+                    log(f"[crash] Warning preserving working DB: {e}")
+
+            if n_recent > CRASH_MAX_RESTARTS_WINDOW:
+                log(
+                    f"[crash] Crash loop detected ({n_recent} exits in {int(CRASH_WINDOW_S)}s); "
+                    f"attempting failover to idle responder before exiting"
+                )
+                self._failover_to_idle_on_crash()
+                os._exit(rc if isinstance(rc, int) and rc > 0 else 1)
+
+            delay_s = min(2.0 * n_recent, 10.0)
+            log(f"[crash] Restarting openjkded in-place in {delay_s:.1f}s (sync_volume_db={not engine_db_valid})...")
+            time.sleep(delay_s)
+            if self.shutting_down:
+                return
+            self.engine_ready.clear()
+            self.map_ready.clear()
+            self.seen_server_init = False
+            try:
+                self.start_engine(standby=False, sync_volume_db=(not engine_db_valid))
+            except Exception as e:
+                log(f"[crash] Failed to restart openjkded ({e}); failing over to idle responder")
+                self._failover_to_idle_on_crash()
+                os._exit(1)
+
+    def _read_stdout(self, proc=None) -> None:
+        p = proc or self.proc
+        assert p and p.stdout
+        for raw_line in p.stdout:
             line = raw_line.rstrip("\r\n")
             print(f"[jka:{self.region}] {self._redact_console_line(line)}", flush=True)
 
@@ -2468,9 +2600,18 @@ class OpenJKSupervisor:
 
             self.append_console_log(f"jka:{self.region}", line)
 
-        log(f"openjkded exited with code {self.proc.poll()}")
+        try:
+            rc = p.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            rc = p.poll()
+        log(f"openjkded exited with code {rc}")
         if not self.shutting_down:
-            os._exit(self.proc.poll() or 1)
+            threading.Thread(
+                target=self._handle_unexpected_engine_exit,
+                args=(p, rc),
+                name="crash-recover",
+                daemon=True,
+            ).start()
 
     def handle_prepare(self, payload: dict) -> tuple[bool, str]:
         t_enter = time.monotonic()
