@@ -82,6 +82,13 @@ IDLE_STATE_R2_KEY = "config/idle_state.json"
 IDLE_SLEEP_SECONDS = int(os.environ.get("IDLE_SLEEP_SECONDS", "600"))
 IDLE_BOOT_GRACE_SECONDS = int(os.environ.get("IDLE_BOOT_GRACE_SECONDS", "300"))
 IDLE_POLL_INTERVAL_S = int(os.environ.get("IDLE_POLL_INTERVAL", "30"))
+PRIMARY_REGION = os.environ.get("JKA_PRIMARY_REGION", "ewr").strip().lower() or "ewr"
+STANDBY_IDLE_TIMEOUT_S = float(os.environ.get("STANDBY_IDLE_TIMEOUT_S", "120"))
+STANDBY_POLL_INTERVAL_S = float(os.environ.get("STANDBY_POLL_INTERVAL_S", "10"))
+EXCLUSIVITY_POLL_INTERVAL_S = float(os.environ.get("EXCLUSIVITY_POLL_INTERVAL_S", "30"))
+EXCLUSIVITY_LIVE_GRACE_S = float(os.environ.get("EXCLUSIVITY_LIVE_GRACE_S", "20"))
+EXCLUSIVITY_CONFIRM_DELAY_S = float(os.environ.get("EXCLUSIVITY_CONFIRM_DELAY_S", "5"))
+STARTUP_TIEBREAK_DELAY_S = float(os.environ.get("STARTUP_TIEBREAK_DELAY_S", "2.0"))
 IDLE_IGNORE_NAMES = {
     n.strip().lower()
     for n in os.environ.get("IDLE_IGNORE_PLAYERS", "elo bot").split(",")
@@ -639,17 +646,98 @@ def find_idle_machine() -> dict | None:
     return None
 
 
+def _region_machine_rank(region: str, machine_id: str, humans: int = 0) -> tuple[int, int, str]:
+    reg = (region or "").strip().lower()
+    return (int(humans), 1 if reg == PRIMARY_REGION else 0, (machine_id or "").strip())
+
+
+def query_peer_health(private_ip: str, control_port: int = CONTROL_PORT, timeout: float = 1.5) -> dict | None:
+    if not private_ip:
+        return None
+    client = PeerHTTPClient(private_ip, control_port, default_timeout=timeout)
+    try:
+        status, body = client.request("GET", "/health", timeout=timeout)
+        if status == 200 and body:
+            data = json.loads(body.decode("utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        return None
+    finally:
+        client.close()
+    return None
+
+
 def another_machine_is_running() -> bool:
+    """Decide whether to boot in STANDBY mode, with deterministic tie-breaking on simultaneous deploys."""
     my_id = os.environ.get("FLY_MACHINE_ID", "").strip()
+    my_region = os.environ.get("FLY_REGION", "local").strip().lower()
     try:
         machines = list_game_machines()
     except Exception as e:
         log(f"Warning: could not query Fly Machines API on startup: {e}")
         return False
-    for m in machines:
-        if m.get("id") != my_id and m.get("state") in ("started", "starting"):
-            log(f"Detected active peer machine {m.get('id')} in {m.get('region')} (state={m.get('state')}) -> booting in STANDBY mode")
+
+    def _active_peers(mlist: list[dict]) -> list[dict]:
+        return [
+            m for m in mlist
+            if m.get("id") != my_id and m.get("state") in ("started", "starting")
+        ]
+
+    peers = _active_peers(machines)
+    if not peers:
+        return False
+
+    # Pass 1: if any peer is already LIVE (standby=False), yield immediately without disturbing it.
+    for m in peers:
+        h = query_peer_health(m.get("private_ip", ""), int(m.get("control_port", CONTROL_PORT)), timeout=1.5)
+        if h is not None and not h.get("standby", False):
+            log(
+                f"Detected live peer machine {m.get('id')} in {m.get('region')} "
+                f"(ready={h.get('ready')}, humans={h.get('human_players', 0)}) -> booting in STANDBY mode"
+            )
             return True
+
+    # Pass 2: simultaneous cold boot (e.g. `flyctl deploy`). Wait briefly, re-probe, and tie-break deterministically.
+    if STARTUP_TIEBREAK_DELAY_S > 0:
+        time.sleep(STARTUP_TIEBREAK_DELAY_S)
+    try:
+        peers = _active_peers(list_game_machines())
+    except Exception as e:
+        log(f"Warning: peer re-check failed during startup arbitration ({e}); yielding to STANDBY")
+        return True
+    if not peers:
+        return False
+
+    my_rank = _region_machine_rank(my_region, my_id, humans=0)
+    booting_peers: list[dict] = []
+    for m in peers:
+        h = query_peer_health(m.get("private_ip", ""), int(m.get("control_port", CONTROL_PORT)), timeout=1.5)
+        if h is not None:
+            if not h.get("standby", False):
+                log(
+                    f"Detected live peer machine {m.get('id')} in {m.get('region')} on re-check "
+                    f"-> booting in STANDBY mode"
+                )
+                return True
+            # Peer is already in STANDBY; do not yield to a standby peer.
+            continue
+        booting_peers.append(m)
+
+    for m in booting_peers:
+        peer_rank = _region_machine_rank(m.get("region", ""), m.get("id", ""), humans=0)
+        if peer_rank > my_rank:
+            log(
+                f"Simultaneous boot tie-break: yielding to peer {m.get('id')} ({m.get('region')}) "
+                f"from {my_id} ({my_region}) -> booting in STANDBY mode"
+            )
+            return True
+
+    if booting_peers:
+        peer_desc = ", ".join(f"{m.get('id')}({m.get('region')})" for m in booting_peers)
+        log(
+            f"Simultaneous boot tie-break: {my_id} ({my_region}) wins over {peer_desc} -> booting LIVE"
+        )
     return False
 
 
@@ -741,6 +829,9 @@ class OpenJKSupervisor:
         self.map_ready = threading.Event()
         self._udp_ip = "127.0.0.1"
         self.last_player_activity_ts = time.monotonic()
+        self.standby_last_activity_ts = time.monotonic()
+        self.live_since_ts = time.monotonic()
+        self._exit_fn = os._exit
         self.ever_had_player = False
         self._last_human_players = 0
         self._last_status_info = ""
@@ -845,6 +936,10 @@ class OpenJKSupervisor:
         threading.Thread(target=self._periodic_log_flush_loop, daemon=True).start()
         if IDLE_SLEEP_SECONDS > 0:
             threading.Thread(target=self._idle_sleep_loop, name="idle-sleep-monitor", daemon=True).start()
+        if STANDBY_IDLE_TIMEOUT_S > 0:
+            threading.Thread(target=self._standby_watchdog_loop, name="standby-watchdog", daemon=True).start()
+        if EXCLUSIVITY_POLL_INTERVAL_S > 0:
+            threading.Thread(target=self._exclusivity_watchdog_loop, name="exclusivity-watchdog", daemon=True).start()
 
     def _init_volume_layout(self) -> None:
         """Prepare /data volume layout, symlink demos onto volume, prune stale tmp files, and load cached R2 base hashes."""
@@ -1462,6 +1557,7 @@ class OpenJKSupervisor:
         return self._compute_and_cache_local_db_hashes()
 
     def handle_stage_db(self, mode: str, expected_sha256: str, raw: bytes) -> tuple[int, str]:
+        self.standby_last_activity_ts = time.monotonic()
         db_path = self.db_path
         with self.db_hash_lock:
             if mode == "delta":
@@ -1998,6 +2094,189 @@ class OpenJKSupervisor:
             fields.pop(transient, None)
         return fields
 
+    def _self_stop(self, reason: str, exit_code: int = 0) -> None:
+        """Cleanly terminate openjkded, request Fly Machine stop, and exit daemon."""
+        log(f"[self-heal] Stopping {self.region} machine (reason={reason})")
+        self.shutting_down = True
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+        app = os.environ.get("FLY_APP_NAME", "").strip()
+        my_id = os.environ.get("FLY_MACHINE_ID", "").strip()
+        if app and my_id and os.environ.get("FLY_API_TOKEN", "").strip():
+            try:
+                fly_api_request("POST", f"/apps/{app}/machines/{my_id}/stop", timeout=5.0)
+            except Exception as e:
+                log(f"[self-heal] Self-stop API note ({reason}): {e}")
+        self._exit_fn(exit_code)
+
+    def _check_orphan_standby_once(self) -> bool:
+        """Stop this VM if it stayed in standby with no migration handover beyond STANDBY_IDLE_TIMEOUT_S."""
+        if self.shutting_down or not self.standby or self.migrating.locked():
+            return False
+        app = os.environ.get("FLY_APP_NAME", "").strip()
+        my_id = os.environ.get("FLY_MACHINE_ID", "").strip()
+        if not app or not my_id or not os.environ.get("FLY_API_TOKEN", "").strip():
+            return False
+        idle_for = time.monotonic() - self.standby_last_activity_ts
+        if idle_for < STANDBY_IDLE_TIMEOUT_S:
+            return False
+
+        log(
+            f"[self-heal] Machine {my_id} ({self.region}) stayed in STANDBY for {idle_for:.0f}s "
+            f"(limit={STANDBY_IDLE_TIMEOUT_S:.0f}s) with no migration handover; draining pending uploads and stopping..."
+        )
+        # Opportunistically flush any locally-stashed demos/logs on this volume before stopping
+        if self.r2.enabled:
+            self._recover_pending_r2_uploads()
+            drain_deadline = time.monotonic() + 90.0
+            while self.r2_queue.unfinished_tasks > 0 and time.monotonic() < drain_deadline:
+                if self.shutting_down or not self.standby or self.migrating.locked():
+                    return False
+                if (time.monotonic() - self.standby_last_activity_ts) < STANDBY_IDLE_TIMEOUT_S:
+                    log("[self-heal] Aborting standby self-stop: migration activity arrived during R2 drain")
+                    return False
+                time.sleep(0.5)
+
+        if self.shutting_down or not self.standby or self.migrating.locked():
+            return False
+        if (time.monotonic() - self.standby_last_activity_ts) < STANDBY_IDLE_TIMEOUT_S:
+            return False
+        self._self_stop(reason="orphan-standby-timeout", exit_code=0)
+        return True
+
+    def _standby_watchdog_loop(self) -> None:
+        poll_s = max(1.0, STANDBY_POLL_INTERVAL_S)
+        while not self.shutting_down:
+            time.sleep(poll_s)
+            if self.shutting_down:
+                return
+            if not self.standby:
+                # A machine only transitions standby -> live, never back to standby
+                return
+            try:
+                if self._check_orphan_standby_once():
+                    return
+            except Exception as e:
+                log(f"[self-heal] Standby watchdog error: {e}")
+
+    def _check_exclusivity_once(self) -> bool:
+        """Enforce single-active-VM invariant while LIVE: stop stale idle VM and resolve any live split-brain."""
+        if (
+            self.shutting_down
+            or self.standby
+            or self.migrating.locked()
+            or not self.map_ready.is_set()
+        ):
+            return False
+        if (time.monotonic() - self.live_since_ts) < EXCLUSIVITY_LIVE_GRACE_S:
+            return False
+        app = os.environ.get("FLY_APP_NAME", "").strip()
+        my_id = os.environ.get("FLY_MACHINE_ID", "").strip()
+        if not app or not my_id or not os.environ.get("FLY_API_TOKEN", "").strip():
+            return False
+
+        try:
+            machines = list_app_machines()
+        except Exception as e:
+            log(f"[self-heal] Exclusivity check Fly API note: {e}")
+            return False
+
+        # 1. Stop stale idle responder if still running alongside a live game VM
+        for m in machines:
+            if is_idle_machine(m) and m.get("state") in ("started", "starting"):
+                try:
+                    log(f"[self-heal] Stopping stale idle responder {m['id']} while {self.region} is live")
+                    fly_api_request("POST", f"/apps/{app}/machines/{m['id']}/stop", timeout=8.0)
+                except Exception as e:
+                    log(f"[self-heal] Stale idle stop note: {e}")
+
+        # 2. Check for another LIVE game VM (split-brain)
+        for m in machines:
+            if is_idle_machine(m):
+                continue
+            peer_id = (m.get("id") or "").strip()
+            if not peer_id or peer_id == my_id or m.get("state") != "started":
+                continue
+            peer_ip = m.get("private_ip", "")
+            peer_port = int(m.get("control_port", CONTROL_PORT))
+            peer_reg = (m.get("region") or "").strip().lower()
+            peer_h = query_peer_health(peer_ip, peer_port, timeout=1.5)
+            if not peer_h or peer_h.get("standby") or not peer_h.get("ready") or not peer_h.get("map_ready"):
+                continue
+
+            ok_st, _, humans = self._query_local_getstatus(timeout=1.5)
+            my_humans = len(humans) if ok_st else self._last_human_players
+            peer_humans = int(peer_h.get("human_players", 0))
+            my_rank = _region_machine_rank(self.region, my_id, my_humans)
+            peer_rank = _region_machine_rank(peer_reg, peer_id, peer_humans)
+            if peer_rank <= my_rank:
+                continue
+
+            log(
+                f"[self-heal] Split-brain detected: peer {peer_id} ({peer_reg}, humans={peer_humans}) "
+                f"outranks {my_id} ({self.region}, humans={my_humans}); confirming in {EXCLUSIVITY_CONFIRM_DELAY_S:.1f}s..."
+            )
+            if EXCLUSIVITY_CONFIRM_DELAY_S > 0:
+                time.sleep(EXCLUSIVITY_CONFIRM_DELAY_S)
+            if self.shutting_down or self.standby or self.migrating.locked():
+                return False
+
+            peer_h2 = query_peer_health(peer_ip, peer_port, timeout=1.5)
+            if not peer_h2 or peer_h2.get("standby") or not peer_h2.get("ready") or not peer_h2.get("map_ready"):
+                log(f"[self-heal] Split-brain cleared on re-check (peer {peer_id} no longer live)")
+                continue
+            ok_st2, _, humans2 = self._query_local_getstatus(timeout=1.5)
+            my_humans2 = len(humans2) if ok_st2 else self._last_human_players
+            peer_humans2 = int(peer_h2.get("human_players", 0))
+            if _region_machine_rank(peer_reg, peer_id, peer_humans2) <= _region_machine_rank(self.region, my_id, my_humans2):
+                log(f"[self-heal] Split-brain rank changed on re-check (my_humans={my_humans2}, peer_humans={peer_humans2}); staying live")
+                continue
+
+            if not self.migrating.acquire(blocking=False):
+                return False
+            try:
+                log(
+                    f"[self-heal] Confirmed split-brain: yielding {my_id} ({self.region}, humans={my_humans2}) "
+                    f"to live peer {peer_id} ({peer_reg}, humans={peer_humans2}) (preserving peer's R2 DB)"
+                )
+                # Flush console log without overwriting the winning peer's authoritative R2 enhanced.db
+                if self.r2.enabled:
+                    self.append_console_log(
+                        f"daemon:{self.region}",
+                        f"Split-brain yield to {peer_reg} ({peer_id}); stopping self",
+                    )
+                    rotated = self.rotate_console_log(reason="split-brain-yield", enqueue_r2=False)
+                    if rotated:
+                        rel, staged = rotated
+                        if os.path.exists(staged):
+                            data = open(staged, "rb").read()
+                            if data and self.r2.put_bytes(rel, data, content_type="text/plain; charset=utf-8", retries=1):
+                                self.r2_uploaded_logs += 1
+                                try:
+                                    os.remove(staged)
+                                except OSError:
+                                    pass
+                self._self_stop(reason=f"split-brain-yield-to-{peer_reg}", exit_code=0)
+                return True
+            finally:
+                self.migrating.release()
+        return False
+
+    def _exclusivity_watchdog_loop(self) -> None:
+        poll_s = max(2.0, EXCLUSIVITY_POLL_INTERVAL_S)
+        while not self.shutting_down:
+            time.sleep(poll_s)
+            if self.shutting_down:
+                return
+            try:
+                if self._check_exclusivity_once():
+                    return
+            except Exception as e:
+                log(f"[self-heal] Exclusivity watchdog error: {e}")
+
     def _stop_idle_if_running(self) -> None:
         """Self-healing: if the tiny idle responder is still started after we are live, stop it."""
         app = os.environ.get("FLY_APP_NAME", "").strip()
@@ -2296,6 +2575,11 @@ class OpenJKSupervisor:
 
     def start_engine(self, standby: bool, sync_volume_db: bool = True) -> None:
         self.standby = standby
+        now = time.monotonic()
+        if standby:
+            self.standby_last_activity_ts = now
+        else:
+            self.live_since_ts = now
         os.makedirs(os.path.join(self.homepath, "base"), exist_ok=True)
         if self.wt_enabled:
             os.makedirs(self.wt_dir, exist_ok=True)
@@ -2404,6 +2688,7 @@ class OpenJKSupervisor:
                     self.export_queue.put(("err", line))
                 elif line.startswith("MIGRATE_IMPORT_OK"):
                     self.standby = False
+                    self.live_since_ts = time.monotonic()
                     self.map_ready.set()
                     self.last_player_activity_ts = time.monotonic()
                     m_cl = re.search(r"\bclients=(\d+)\b", line)
@@ -2614,6 +2899,7 @@ class OpenJKSupervisor:
             ).start()
 
     def handle_prepare(self, payload: dict) -> tuple[bool, str]:
+        self.standby_last_activity_ts = time.monotonic()
         t_enter = time.monotonic()
         if not self.engine_ready.wait(timeout=20.0):
             return False, "engine not ready"
@@ -2714,6 +3000,7 @@ class OpenJKSupervisor:
         return True, detail
 
     def handle_stage_demo(self, relpath: str, offset: int, data: bytes) -> tuple[bool, str]:
+        self.standby_last_activity_ts = time.monotonic()
         norm = sanitize_archive_relpath(relpath)
         if not norm:
             return False, f"invalid archive relpath: {relpath}"
@@ -2727,6 +3014,7 @@ class OpenJKSupervisor:
         return True, f"staged {norm} +{len(data)}B @ {offset}"
 
     def handle_import(self, payload: dict) -> tuple[bool, str]:
+        self.standby_last_activity_ts = time.monotonic()
         t_enter = time.monotonic()
         if not self.engine_ready.wait(timeout=20.0):
             return False, "engine not ready"

@@ -21,7 +21,7 @@ primary_region = "ewr"
 [[mounts]]
   source = "jka_data"
   destination = "/data"
-  initial_size = "1gb"
+  initial_size = "10gb"
 
 [[restart]]
   policy = "never"
