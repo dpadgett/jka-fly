@@ -111,6 +111,11 @@ def main():
     assert idle.handle_udp_packet(b"", ("9.9.9.9", 5555)) is None
     assert idle.handle_udp_packet(b"\xff\xff\xff\xffrcon wrongpw status\n", ("9.9.9.9", 5555)) is None
     assert wake_calls == [], f"false wake triggered: {wake_calls}"
+    # The country is the one of the region that just ran, and gone if that one announced none
+    for fields, want in (({"country": "GB"}, b"\\country\\GB"), ({"country": "US"}, b"\\country\\US"), ({}, None)):
+        idle.apply_state_update({"info_fields": fields}, source="test")
+        reply = idle.build_info_response("cc1")
+        assert (want in reply) if want else (b"\\country\\" not in reply), reply
     print("[PASS 1] getstatus/getinfo/ASE-disconnect replies match OpenJK format; non-OOB/wrong-rcon/short-QUIC never wake")
 
     # 2. Rate limiting blocks query & disconnect floods without crashing or waking
