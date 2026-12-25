@@ -49,6 +49,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB_BLOCK_SIZE = 16384
@@ -74,6 +75,12 @@ LOG_FLUSH_INTERVAL_S = int(os.environ.get("R2_LOG_FLUSH_INTERVAL", "900"))
 LOG_MAX_BYTES = int(os.environ.get("R2_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 PENDING_DIR = os.environ.get("R2_PENDING_DIR", "/tmp/r2_pending")
 VOLUME_MIN_FREE_BYTES = int(os.environ.get("R2_VOLUME_MIN_FREE_MB", "150")) * 1024 * 1024
+R2_MAPS_SYNC_INTERVAL_S = int(os.environ.get("R2_MAPS_SYNC_INTERVAL", "120"))
+R2_MAPS_MAX_TOTAL_BYTES = int(os.environ.get("R2_MAPS_MAX_TOTAL_MB", "4096")) * 1024 * 1024
+R2_MAPS_MAX_FILE_BYTES = int(os.environ.get("R2_MAPS_MAX_FILE_MB", "512")) * 1024 * 1024
+PROTECTED_PK3_NAMES = frozenset({"assets0.pk3", "assets1.pk3", "assets2.pk3", "assets3.pk3"})
+_PK3_NAME_RE = re.compile(r"^[A-Za-z0-9._+()\[\] -]+\.pk3$", re.IGNORECASE)
+_MAPNAME_RE = re.compile(r"^[A-Za-z0-9_/-]+$")
 CRASH_WINDOW_S = float(os.environ.get("CRASH_RESTART_WINDOW_S", "300"))
 CRASH_MAX_RESTARTS_WINDOW = int(os.environ.get("CRASH_MAX_RESTARTS", "4"))
 IMPORT_MAX_DEMO_TAIL_BYTES = int(os.environ.get("MIGRATE_IMPORT_MAX_DEMO_TAIL_BYTES", str(2 * 1024 * 1024)))
@@ -134,6 +141,34 @@ def sanitize_log_relpath(relpath: str) -> str | None:
 
 def sanitize_archive_relpath(relpath: str) -> str | None:
     return sanitize_relpath(relpath, ("demos/", "logs/"))
+
+
+def normalize_r2_prefix(prefix: str) -> str:
+    p = (prefix or "").replace("\\", "/").strip().strip("/")
+    return f"{p}/" if p else ""
+
+
+def sanitize_pk3_filename(key: str, prefix: str = "") -> str | None:
+    """Validate an R2 object key as a flat, safe custom .pk3 filename (blocking base assets & traversal)."""
+    if not key:
+        return None
+    clean_key = key.replace("\\", "/")
+    norm_prefix = normalize_r2_prefix(prefix)
+    if norm_prefix:
+        if not clean_key.startswith(norm_prefix):
+            return None
+        rel = clean_key[len(norm_prefix):]
+    else:
+        rel = clean_key.lstrip("/")
+    if not rel or "/" in rel or "\\" in rel or "\x00" in rel:
+        return None
+    if rel.startswith(".") or ".." in rel or len(rel) > 200:
+        return None
+    if not _PK3_NAME_RE.match(rel):
+        return None
+    if rel.lower() in PROTECTED_PK3_NAMES:
+        return None
+    return rel
 
 
 def compute_file_hashes_all(path: str, block_size: int = DB_BLOCK_SIZE) -> tuple[int, str, str, bytes]:
@@ -404,12 +439,24 @@ def apply_db_full(gz_bytes: bytes, dest_path: str, expected_sha256: str) -> tupl
 class R2Client:
     """Zero-dependency AWS SigV4 S3 client for Cloudflare R2."""
 
-    def __init__(self):
-        self.endpoint = os.environ.get("R2_ENDPOINT", "").strip().rstrip("/")
-        self.bucket = os.environ.get("R2_BUCKET", "").strip().strip("/")
-        self.access_key = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
-        self.secret_key = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
-        self.region = os.environ.get("R2_REGION", "auto").strip() or "auto"
+    def __init__(
+        self,
+        endpoint: str | None = None,
+        bucket: str | None = None,
+        access_key: str | None = None,
+        secret_key: str | None = None,
+        region: str | None = None,
+    ):
+        raw_ep = os.environ.get("R2_ENDPOINT", "") if endpoint is None else endpoint
+        raw_bkt = os.environ.get("R2_BUCKET", "") if bucket is None else bucket
+        raw_ak = os.environ.get("R2_ACCESS_KEY_ID", "") if access_key is None else access_key
+        raw_sk = os.environ.get("R2_SECRET_ACCESS_KEY", "") if secret_key is None else secret_key
+        raw_reg = os.environ.get("R2_REGION", "auto") if region is None else region
+        self.endpoint = raw_ep.strip().rstrip("/")
+        self.bucket = raw_bkt.strip().strip("/")
+        self.access_key = raw_ak.strip()
+        self.secret_key = raw_sk.strip()
+        self.region = raw_reg.strip() or "auto"
         self.parsed = urllib.parse.urlparse(self.endpoint) if self.endpoint else None
         if self.parsed and self.parsed.scheme and self.parsed.netloc:
             # Handle Cloudflare dashboard copy-paste where S3 API URL includes /<bucket>
@@ -426,9 +473,16 @@ class R2Client:
     def _hmac(self, key: bytes, msg: str) -> bytes:
         return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
-    def _request_raw(self, method: str, key: str = "", query_params: dict | None = None,
-                     payload: bytes = b"", content_type: str | None = None, timeout: float = 30.0,
-                     payload_sha256: str = "", meta: dict[str, str] | None = None) -> tuple[int, bytes, dict[str, str]]:
+    def _build_signed_request(
+        self,
+        method: str,
+        key: str = "",
+        query_params: dict | None = None,
+        payload: bytes = b"",
+        content_type: str | None = None,
+        payload_sha256: str = "",
+        meta: dict[str, str] | None = None,
+    ) -> urllib.request.Request:
         assert self.parsed is not None
         host = self.parsed.netloc
         path_raw = f"/{self.bucket}/{key.lstrip('/')}" if key else f"/{self.bucket}"
@@ -496,8 +550,25 @@ class R2Client:
         if canonical_query:
             url += f"?{canonical_query}"
 
-        req = urllib.request.Request(url, data=(payload if method in ("PUT", "POST") else None),
-                                     headers=headers, method=method)
+        return urllib.request.Request(
+            url,
+            data=(payload if method in ("PUT", "POST") else None),
+            headers=headers,
+            method=method,
+        )
+
+    def _request_raw(self, method: str, key: str = "", query_params: dict | None = None,
+                     payload: bytes = b"", content_type: str | None = None, timeout: float = 30.0,
+                     payload_sha256: str = "", meta: dict[str, str] | None = None) -> tuple[int, bytes, dict[str, str]]:
+        req = self._build_signed_request(
+            method,
+            key=key,
+            query_params=query_params,
+            payload=payload,
+            content_type=content_type,
+            payload_sha256=payload_sha256,
+            meta=meta,
+        )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, resp.read(), resp_hdrs
@@ -592,18 +663,125 @@ class R2Client:
         exists, _ = self.head_meta(key, retries=1, timeout=15.0)
         return exists
 
-    def list_keys(self, prefix: str = "") -> list[str]:
+    def download_file(
+        self,
+        key: str,
+        dest_path: str,
+        retries: int = 3,
+        timeout: float = 120.0,
+        expected_size: int | None = None,
+        verify_zip: bool = False,
+    ) -> tuple[bool, int, str]:
+        """Stream an object to dest_path atomically (64KB chunks, optional size + ZIP central-dir check)."""
+        if not self.enabled:
+            return False, 0, "disabled"
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        tmp_path = f"{dest_path}.dl.tmp"
+        for attempt in range(retries):
+            try:
+                req = self._build_signed_request("GET", key=key)
+                written = 0
+                etag = ""
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    etag = (resp.headers.get("ETag") or "").strip().strip('"')
+                    with open(tmp_path, "wb") as f:
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            written += len(chunk)
+                if expected_size is not None and written != expected_size:
+                    raise OSError(f"size mismatch for {key}: got {written}B, expected {expected_size}B")
+                if verify_zip:
+                    try:
+                        with zipfile.ZipFile(tmp_path, "r") as zf:
+                            zf.namelist()
+                    except zipfile.BadZipFile as ze:
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                        log(f"[R2] Rejecting invalid ZIP/PK3 {key}: {ze}")
+                        return False, 0, "invalid-zip"
+                os.replace(tmp_path, dest_path)
+                return True, written, etag
+            except urllib.error.HTTPError as e:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                if e.code == 404:
+                    return False, 0, "not-found"
+                if attempt + 1 >= retries:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                if attempt + 1 >= retries:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+        return False, 0, "failed"
+
+    def list_objects(self, prefix: str = "", timeout: float = 20.0, retries: int = 2) -> list[dict]:
+        """Paginated S3 ListObjectsV2 returning [{key, size, etag, last_modified}, ...]."""
         if not self.enabled:
             return []
-        params = {"list-type": "2"}
-        if prefix:
-            params["prefix"] = prefix
-        _, body = self._request("GET", "", query_params=params, timeout=20.0)
-        root = ET.fromstring(body)
-        ns = ""
-        if root.tag.startswith("{"):
-            ns = root.tag.split("}")[0] + "}"
-        return [el.text for el in root.findall(f".//{ns}Key") if el.text]
+        results: list[dict] = []
+        token: str | None = None
+        for _ in range(100):
+            params = {"list-type": "2"}
+            if prefix:
+                params["prefix"] = prefix
+            if token:
+                params["continuation-token"] = token
+            body = b""
+            for attempt in range(retries):
+                try:
+                    _, body = self._request("GET", "", query_params=params, timeout=timeout)
+                    break
+                except Exception:
+                    if attempt + 1 >= retries:
+                        raise
+                    time.sleep(0.5 * (attempt + 1))
+            root = ET.fromstring(body)
+            ns = ""
+            if root.tag.startswith("{"):
+                ns = root.tag.split("}")[0] + "}"
+            for item in root.findall(f".//{ns}Contents"):
+                k_el = item.find(f"{ns}Key")
+                if k_el is None or not k_el.text:
+                    continue
+                s_el = item.find(f"{ns}Size")
+                e_el = item.find(f"{ns}ETag")
+                lm_el = item.find(f"{ns}LastModified")
+                try:
+                    sz = int(s_el.text) if (s_el is not None and s_el.text) else 0
+                except ValueError:
+                    sz = 0
+                etag = (e_el.text or "").strip().strip('"') if e_el is not None else ""
+                last_mod = (lm_el.text or "").strip() if lm_el is not None else ""
+                results.append({
+                    "key": k_el.text,
+                    "size": sz,
+                    "etag": etag,
+                    "last_modified": last_mod,
+                })
+            trunc_el = root.find(f".//{ns}IsTruncated")
+            next_el = root.find(f".//{ns}NextContinuationToken")
+            is_trunc = (trunc_el is not None and (trunc_el.text or "").strip().lower() == "true")
+            if not is_trunc or next_el is None or not next_el.text:
+                break
+            token = next_el.text
+        return results
+
+    def list_keys(self, prefix: str = "") -> list[str]:
+        return [obj["key"] for obj in self.list_objects(prefix=prefix)]
 
 
 def fly_api_request(method: str, path: str, body=None, timeout: float = 15.0):
@@ -893,6 +1071,36 @@ class OpenJKSupervisor:
         self.r2_uploaded_db_deltas = 0
         self.r2_uploaded_logs = 0
         self.r2_last_error = ""
+
+        # Separate Cloudflare R2 custom-maps (.pk3) bucket (read-only from server perspective)
+        maps_bucket = os.environ.get("R2_MAPS_BUCKET", "").strip().strip("/")
+        self.maps_r2_prefix = normalize_r2_prefix(os.environ.get("R2_MAPS_PREFIX", ""))
+        if maps_bucket:
+            self.maps_r2 = R2Client(
+                endpoint=os.environ.get("R2_MAPS_ENDPOINT", "").strip() or os.environ.get("R2_ENDPOINT", "").strip(),
+                bucket=maps_bucket,
+                access_key=os.environ.get("R2_MAPS_ACCESS_KEY_ID", "").strip() or os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
+                secret_key=os.environ.get("R2_MAPS_SECRET_ACCESS_KEY", "").strip() or os.environ.get("R2_SECRET_ACCESS_KEY", "").strip(),
+                region=os.environ.get("R2_MAPS_REGION", "").strip() or os.environ.get("R2_REGION", "auto").strip() or "auto",
+            )
+        else:
+            self.maps_r2 = R2Client(endpoint="", bucket="", access_key="", secret_key="", region="auto")
+        self.pk3_store_dir = (
+            os.path.join(self.data_dir, "pk3s")
+            if self.has_volume
+            else os.path.join(self.homepath, ".pk3s_cache")
+        )
+        self.pk3_manifest_path = os.path.join(self.pk3_store_dir, ".manifest.json")
+        self._maps_sync_lock = threading.Lock()
+        self.maps_sync_done = threading.Event()
+        if not self.maps_r2.enabled:
+            self.maps_sync_done.set()
+        self.r2_maps_count = 0
+        self.r2_maps_total_bytes = 0
+        self.r2_maps_last_sync_ts = 0.0
+        self._maps_last_sync_mono = 0.0
+        self.r2_maps_last_error = ""
+
         os.makedirs(self.pending_dir, exist_ok=True)
         os.makedirs(self.db_tmp_dir, exist_ok=True)
         os.makedirs(os.path.join(self.homepath, "base"), exist_ok=True)
@@ -934,6 +1142,8 @@ class OpenJKSupervisor:
         threading.Thread(target=self._r2_upload_worker, daemon=True).start()
         threading.Thread(target=self._periodic_db_backup_loop, daemon=True).start()
         threading.Thread(target=self._periodic_log_flush_loop, daemon=True).start()
+        if self.maps_r2.enabled and R2_MAPS_SYNC_INTERVAL_S > 0:
+            threading.Thread(target=self._periodic_maps_sync_loop, name="r2-maps-sync", daemon=True).start()
         if IDLE_SLEEP_SECONDS > 0:
             threading.Thread(target=self._idle_sleep_loop, name="idle-sleep-monitor", daemon=True).start()
         if STANDBY_IDLE_TIMEOUT_S > 0:
@@ -973,6 +1183,19 @@ class OpenJKSupervisor:
                 shutil.rmtree(staging_dir)
             except OSError:
                 pass
+        # Clean leftover interrupted custom-map downloads and mount cached .pk3 symlinks if enabled
+        if os.path.isdir(self.pk3_store_dir):
+            try:
+                for fn in os.listdir(self.pk3_store_dir):
+                    if fn.endswith(".dl.tmp") or fn.endswith(".manifest.tmp"):
+                        try:
+                            os.remove(os.path.join(self.pk3_store_dir, fn))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            if self.maps_r2.enabled:
+                self._ensure_pk3_symlinks()
         # Symlink homepath/base/demos -> /data/demos so moving closed demos into /data/r2_pending
         # on disconnect or migration handover is an instant (<1ms) atomic same-FS rename.
         if self.volume_demos_dir:
@@ -1475,29 +1698,497 @@ class OpenJKSupervisor:
         if not self.r2.enabled:
             log("[R2] Not configured (R2_* env vars unset); running without R2 persistence")
             self.db_prefetch_done.set()
-            return
-        log(f"[R2] Cold boot: checking R2 bucket '{self.r2.bucket}' for keys & enhanced.db...")
-        self._recover_pending_r2_uploads()
-        for key, local_path in self._config_file_paths():
+        else:
+            log(f"[R2] Cold boot: checking R2 bucket '{self.r2.bucket}' for keys & enhanced.db...")
+            self._recover_pending_r2_uploads()
+            for key, local_path in self._config_file_paths():
+                try:
+                    data = self.r2.get_bytes(key)
+                    if data is not None and len(data) > 0:
+                        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+                        with open(local_path, "wb") as f:
+                            f.write(data)
+                        if local_path.endswith("key.pem"):
+                            os.chmod(local_path, 0o600)
+                        self.r2_seeded_keys.add(key)
+                        log(f"[R2] Restored {key} -> {local_path} ({len(data)} bytes)")
+                    else:
+                        log(f"[R2] {key} not in bucket yet (will seed on first boot)")
+                except Exception as e:
+                    log(f"[R2] Warning restoring {key}: {e}")
             try:
-                data = self.r2.get_bytes(key)
-                if data is not None and len(data) > 0:
-                    os.makedirs(os.path.dirname(local_path), exist_ok=True)
-                    with open(local_path, "wb") as f:
-                        f.write(data)
-                    if local_path.endswith("key.pem"):
-                        os.chmod(local_path, 0o600)
-                    self.r2_seeded_keys.add(key)
-                    log(f"[R2] Restored {key} -> {local_path} ({len(data)} bytes)")
-                else:
-                    log(f"[R2] {key} not in bucket yet (will seed on first boot)")
+                self._bootstrap_db_from_r2_or_volume()
             except Exception as e:
-                log(f"[R2] Warning restoring {key}: {e}")
+                log(f"[R2] Warning restoring {DB_R2_BASE_KEY}: {e}")
+            self.db_prefetch_done.set()
+
+        if self.maps_r2.enabled:
+            self.sync_maps_from_r2(reason="boot", timeout=20.0)
+        else:
+            self.maps_sync_done.set()
+
+    def _load_pk3_manifest(self) -> dict[str, dict]:
+        if not os.path.isfile(self.pk3_manifest_path):
+            return {}
         try:
-            self._bootstrap_db_from_r2_or_volume()
+            data = json.loads(open(self.pk3_manifest_path, "r", encoding="utf-8").read())
+            if not isinstance(data, dict):
+                return {}
+            if data.get("bucket") != self.maps_r2.bucket or data.get("prefix", "") != self.maps_r2_prefix:
+                return {}
+            files = data.get("files")
+            return files if isinstance(files, dict) else {}
         except Exception as e:
-            log(f"[R2] Warning restoring {DB_R2_BASE_KEY}: {e}")
-        self.db_prefetch_done.set()
+            log(f"[R2-maps] Warning reading manifest {self.pk3_manifest_path}: {e}")
+            return {}
+
+    def _save_pk3_manifest(self, files_map: dict[str, dict]) -> None:
+        try:
+            os.makedirs(self.pk3_store_dir, exist_ok=True)
+            payload = {
+                "version": 1,
+                "bucket": self.maps_r2.bucket,
+                "prefix": self.maps_r2_prefix,
+                "files": files_map,
+            }
+            tmp_path = self.pk3_manifest_path + ".manifest.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, sort_keys=True)
+            os.replace(tmp_path, self.pk3_manifest_path)
+        except Exception as e:
+            log(f"[R2-maps] Warning saving manifest {self.pk3_manifest_path}: {e}")
+
+    def _ensure_pk3_symlinks(self) -> tuple[int, int]:
+        """Ensure every cached .pk3 in pk3_store_dir is symlinked into homepath/base and prune stale managed symlinks."""
+        store_abs = os.path.abspath(self.pk3_store_dir)
+        home_base = os.path.join(self.homepath, "base")
+        os.makedirs(home_base, exist_ok=True)
+
+        present: dict[str, int] = {}
+        if os.path.isdir(store_abs):
+            try:
+                for fn in sorted(os.listdir(store_abs)):
+                    if not sanitize_pk3_filename(fn):
+                        continue
+                    full = os.path.join(store_abs, fn)
+                    if not os.path.isfile(full) or os.path.islink(full):
+                        continue
+                    try:
+                        sz = os.path.getsize(full)
+                    except OSError:
+                        continue
+                    if sz <= 0:
+                        continue
+                    present[fn] = sz
+                    link_path = os.path.join(home_base, fn)
+                    try:
+                        if os.path.islink(link_path):
+                            raw_tgt = os.readlink(link_path)
+                            abs_tgt = os.path.abspath(
+                                raw_tgt if os.path.isabs(raw_tgt) else os.path.join(home_base, raw_tgt)
+                            )
+                            if abs_tgt != full:
+                                os.unlink(link_path)
+                                os.symlink(full, link_path)
+                        elif os.path.exists(link_path):
+                            log(f"[R2-maps] Warning: non-symlink file already exists at {link_path}; leaving untouched")
+                        else:
+                            os.symlink(full, link_path)
+                    except OSError as e:
+                        log(f"[R2-maps] Warning symlinking {link_path} -> {full}: {e}")
+            except OSError as e:
+                log(f"[R2-maps] Warning scanning {store_abs}: {e}")
+
+        # Remove managed symlinks pointing into pk3_store_dir whose backing file was deleted
+        try:
+            for fn in os.listdir(home_base):
+                link_path = os.path.join(home_base, fn)
+                if not os.path.islink(link_path):
+                    continue
+                try:
+                    raw_tgt = os.readlink(link_path)
+                    abs_tgt = os.path.abspath(
+                        raw_tgt if os.path.isabs(raw_tgt) else os.path.join(home_base, raw_tgt)
+                    )
+                    if abs_tgt.startswith(store_abs + os.sep) and fn not in present:
+                        os.unlink(link_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+        total_bytes = sum(present.values())
+        self.r2_maps_count = len(present)
+        self.r2_maps_total_bytes = total_bytes
+        return len(present), total_bytes
+
+    def sync_maps_from_r2(self, reason: str = "boot", timeout: float = 20.0) -> dict:
+        """Sync custom .pk3 files from the separate R2 maps bucket into pk3_store_dir and symlink into homepath/base."""
+        with self._maps_sync_lock:
+            if not self.maps_r2.enabled:
+                self.maps_sync_done.set()
+                return {
+                    "ok": True,
+                    "enabled": False,
+                    "added": [],
+                    "updated": [],
+                    "removed": [],
+                    "skipped": [],
+                    "errors": [],
+                    "downloaded_bytes": 0,
+                    "total": 0,
+                    "total_bytes": 0,
+                }
+
+            t0 = time.monotonic()
+            os.makedirs(self.pk3_store_dir, exist_ok=True)
+            try:
+                objects = self.maps_r2.list_objects(prefix=self.maps_r2_prefix, timeout=timeout, retries=2)
+            except Exception as e:
+                self.r2_maps_last_error = str(e)
+                cnt, total_b = self._ensure_pk3_symlinks()
+                self.maps_sync_done.set()
+                log(
+                    f"[R2-maps] List failed for bucket '{self.maps_r2.bucket}' ({e}); "
+                    f"preserving {cnt} cached pk3(s) ({total_b // (1024 * 1024)}MB)"
+                )
+                return {
+                    "ok": False,
+                    "enabled": True,
+                    "error": str(e),
+                    "added": [],
+                    "updated": [],
+                    "removed": [],
+                    "skipped": [],
+                    "errors": [str(e)],
+                    "downloaded_bytes": 0,
+                    "total": cnt,
+                    "total_bytes": total_b,
+                }
+
+            remote_map: dict[str, dict] = {}
+            seen_lower: dict[str, str] = {}
+            ignored: list[str] = []
+            for obj in sorted(objects, key=lambda o: o.get("key", "")):
+                key = obj.get("key", "")
+                name = sanitize_pk3_filename(key, self.maps_r2_prefix)
+                if not name:
+                    if key and not key.endswith("/"):
+                        ignored.append(key)
+                    continue
+                low = name.lower()
+                if low in seen_lower:
+                    ignored.append(f"{key} (case collision with {seen_lower[low]})")
+                    continue
+                seen_lower[low] = name
+                remote_map[name] = obj
+
+            if ignored and reason in ("boot", "standby", "rcon", "http-api"):
+                preview = ", ".join(ignored[:5])
+                suffix = f" (+{len(ignored) - 5} more)" if len(ignored) > 5 else ""
+                log(f"[R2-maps] Ignored {len(ignored)} non-pk3/protected key(s): {preview}{suffix}")
+
+            manifest_files = self._load_pk3_manifest()
+            added: list[str] = []
+            updated: list[str] = []
+            removed: list[str] = []
+            skipped: list[str] = []
+            errors: list[str] = []
+            downloaded_bytes = 0
+
+            # 1. Remove stale local cached .pk3s no longer in the R2 bucket first (reclaims quota & volume space)
+            try:
+                for fn in sorted(os.listdir(self.pk3_store_dir)):
+                    if not sanitize_pk3_filename(fn):
+                        continue
+                    full = os.path.join(self.pk3_store_dir, fn)
+                    if not os.path.isfile(full) or os.path.islink(full):
+                        continue
+                    if fn not in remote_map:
+                        try:
+                            os.remove(full)
+                            removed.append(fn)
+                        except OSError as e:
+                            errors.append(f"remove {fn}: {e}")
+            except OSError as e:
+                errors.append(f"scan store: {e}")
+
+            # Compute current cached size after pruning removed files
+            cached_bytes = 0
+            try:
+                for fn in os.listdir(self.pk3_store_dir):
+                    if not sanitize_pk3_filename(fn):
+                        continue
+                    full = os.path.join(self.pk3_store_dir, fn)
+                    if os.path.isfile(full) and not os.path.islink(full):
+                        try:
+                            cached_bytes += os.path.getsize(full)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+            # 2. Download new or updated .pk3s (matching ETag + size -> 0B skip)
+            new_manifest_files: dict[str, dict] = {}
+            for name, obj in sorted(remote_map.items()):
+                local_path = os.path.join(self.pk3_store_dir, name)
+                prev_meta = manifest_files.get(name) if isinstance(manifest_files.get(name), dict) else None
+                local_exists = os.path.isfile(local_path) and not os.path.islink(local_path)
+                local_sz = os.path.getsize(local_path) if local_exists else 0
+                obj_size = int(obj.get("size", 0))
+                obj_etag = str(obj.get("etag", ""))
+
+                if (
+                    prev_meta is not None
+                    and prev_meta.get("invalid_zip")
+                    and obj_etag
+                    and prev_meta.get("etag") == obj_etag
+                    and int(prev_meta.get("size", -1)) == obj_size
+                ):
+                    skipped.append(f"{name}:invalid-zip-cached")
+                    new_manifest_files[name] = prev_meta
+                    continue
+
+                if (
+                    local_exists
+                    and prev_meta is not None
+                    and not prev_meta.get("invalid_zip")
+                    and obj_etag
+                    and prev_meta.get("etag") == obj_etag
+                    and int(prev_meta.get("size", -1)) == obj_size
+                    and local_sz == obj_size
+                ):
+                    new_manifest_files[name] = prev_meta
+                    continue
+
+                if obj_size <= 0:
+                    skipped.append(f"{name}:empty")
+                    continue
+                if R2_MAPS_MAX_FILE_BYTES > 0 and obj_size > R2_MAPS_MAX_FILE_BYTES:
+                    log(
+                        f"[R2-maps] Skipping {name} ({obj_size // (1024 * 1024)}MB exceeds "
+                        f"R2_MAPS_MAX_FILE_MB={R2_MAPS_MAX_FILE_BYTES // (1024 * 1024)}MB)"
+                    )
+                    skipped.append(f"{name}:file-too-large")
+                    if local_exists and prev_meta:
+                        new_manifest_files[name] = prev_meta
+                    continue
+
+                projected_total = cached_bytes - local_sz + obj_size
+                if R2_MAPS_MAX_TOTAL_BYTES > 0 and projected_total > R2_MAPS_MAX_TOTAL_BYTES:
+                    log(
+                        f"[R2-maps] Skipping {name} ({obj_size // (1024 * 1024)}MB would push total to "
+                        f"{projected_total // (1024 * 1024)}MB > R2_MAPS_MAX_TOTAL_MB={R2_MAPS_MAX_TOTAL_BYTES // (1024 * 1024)}MB)"
+                    )
+                    skipped.append(f"{name}:total-cap-exceeded")
+                    if local_exists and prev_meta:
+                        new_manifest_files[name] = prev_meta
+                    continue
+
+                delta_bytes = max(0, obj_size - local_sz)
+                if self.has_volume and VOLUME_MIN_FREE_BYTES > 0:
+                    try:
+                        free_now = shutil.disk_usage(self.data_dir).free
+                        if free_now - delta_bytes < VOLUME_MIN_FREE_BYTES:
+                            self._enforce_volume_free_space()
+                            free_now = shutil.disk_usage(self.data_dir).free
+                        if free_now - delta_bytes < VOLUME_MIN_FREE_BYTES:
+                            log(
+                                f"[R2-maps] Skipping {name} ({obj_size}B): insufficient free space on {self.data_dir} "
+                                f"(free={free_now // (1024 * 1024)}MB, min={VOLUME_MIN_FREE_BYTES // (1024 * 1024)}MB)"
+                            )
+                            skipped.append(f"{name}:volume-low-space")
+                            if local_exists and prev_meta:
+                                new_manifest_files[name] = prev_meta
+                            continue
+                    except OSError:
+                        pass
+
+                try:
+                    ok_dl, dl_bytes, dl_etag = self.maps_r2.download_file(
+                        obj["key"],
+                        local_path,
+                        retries=3,
+                        timeout=max(60.0, timeout),
+                        expected_size=obj_size,
+                        verify_zip=True,
+                    )
+                except Exception as e:
+                    ok_dl, dl_bytes, dl_etag = False, 0, str(e)
+
+                if ok_dl:
+                    cached_bytes = cached_bytes - local_sz + dl_bytes
+                    new_manifest_files[name] = {
+                        "key": obj["key"],
+                        "etag": obj_etag or dl_etag,
+                        "size": dl_bytes,
+                        "last_modified": obj.get("last_modified", ""),
+                    }
+                    downloaded_bytes += dl_bytes
+                    if local_exists:
+                        updated.append(name)
+                    else:
+                        added.append(name)
+                else:
+                    msg = f"{name}:{dl_etag}"
+                    if dl_etag == "invalid-zip":
+                        skipped.append(msg)
+                        if not local_exists and obj_etag:
+                            new_manifest_files[name] = {
+                                "key": obj["key"],
+                                "etag": obj_etag,
+                                "size": obj_size,
+                                "last_modified": obj.get("last_modified", ""),
+                                "invalid_zip": True,
+                            }
+                    elif dl_etag == "not-found":
+                        skipped.append(msg)
+                    else:
+                        errors.append(msg)
+                    log(f"[R2-maps] Download failed for {name}: {dl_etag}")
+                    if local_exists and prev_meta:
+                        new_manifest_files[name] = prev_meta
+
+            cnt, total_b = self._ensure_pk3_symlinks()
+            self._save_pk3_manifest(new_manifest_files)
+            dt_ms = (time.monotonic() - t0) * 1000
+            self.r2_maps_last_sync_ts = time.time()
+            self._maps_last_sync_mono = time.monotonic()
+            self.r2_maps_last_error = "; ".join(errors[:3]) if errors else ""
+            self.maps_sync_done.set()
+
+            changed = bool(added or updated or removed)
+            if changed:
+                log(
+                    f"[R2-maps] Synced '{self.maps_r2.bucket}' "
+                    f"(+{len(added)} added, ~{len(updated)} updated, -{len(removed)} removed, "
+                    f"{downloaded_bytes}B downloaded, total={cnt} pk3(s) / {total_b / (1024 * 1024):.1f}MB "
+                    f"in {dt_ms:.0f} ms, reason={reason})"
+                )
+            elif reason != "periodic":
+                log(
+                    f"[R2-maps] Up to date with '{self.maps_r2.bucket}' "
+                    f"({cnt} custom pk3(s), {total_b / (1024 * 1024):.1f}MB cached, 0B downloaded in {dt_ms:.0f} ms, reason={reason})"
+                )
+
+            return {
+                "ok": len(errors) == 0,
+                "enabled": True,
+                "added": added,
+                "updated": updated,
+                "removed": removed,
+                "skipped": skipped,
+                "errors": errors,
+                "downloaded_bytes": downloaded_bytes,
+                "total": cnt,
+                "total_bytes": total_b,
+            }
+
+    def prefetch_maps_from_r2_async(self) -> None:
+        """On standby boot, sync custom .pk3s in parallel with openjkded startup before /prepare runs migrate_prepare."""
+        if not self.maps_r2.enabled:
+            self.maps_sync_done.set()
+            return
+
+        def _worker():
+            try:
+                self.sync_maps_from_r2(reason="standby", timeout=15.0)
+            except Exception as e:
+                log(f"[R2-maps] Standby prefetch note: {e}")
+            finally:
+                self.maps_sync_done.set()
+
+        threading.Thread(target=_worker, name="r2-maps-prefetch", daemon=True).start()
+
+    def _reload_current_map_for_pk3s(self, reason: str = "r2-maps") -> str:
+        """Trigger SV_SpawnServer() -> FS_Restart() via `map <current_map>` so newly symlinked .pk3s become loadable."""
+        cur_map = self.default_map
+        ok_st, infostr, _ = self._query_local_getstatus(timeout=1.5)
+        if ok_st and infostr:
+            parsed = self._parse_infostring(infostr)
+            cand = (parsed.get("mapname") or "").strip()
+            if cand and _MAPNAME_RE.match(cand):
+                cur_map = cand
+        if not _MAPNAME_RE.match(cur_map):
+            cur_map = "mp/ctf_kejim"
+        log(f"[R2-maps] Reloading map '{cur_map}' to run FS_Restart() (reason={reason})")
+        self.send_cmd(f"map {cur_map}")
+        return cur_map
+
+    def _handle_rcon_syncmaps(self, reload_now: bool = False) -> None:
+        """Handle `rcon syncmaps [reload]` by syncing custom .pk3s immediately and optionally triggering FS_Restart()."""
+        if not self.maps_r2.enabled:
+            self.broadcast_status("^3[Maps] ^7R2 custom maps sync is not configured (R2_MAPS_BUCKET unset).")
+            return
+        res = self.sync_maps_from_r2(reason="rcon", timeout=20.0)
+        if not res.get("ok"):
+            err = res.get("error") or "; ".join(res.get("errors") or []) or "unknown error"
+            self.broadcast_status(f"^1[Maps] ^7R2 sync failed: {err[:100]}")
+            return
+        added = res.get("added") or []
+        updated = res.get("updated") or []
+        removed = res.get("removed") or []
+        total = int(res.get("total", 0))
+        changed = bool(added or updated or removed)
+
+        ok_st, _, humans = self._query_local_getstatus(timeout=1.5)
+        has_humans = bool(ok_st and humans)
+
+        if reload_now:
+            if changed:
+                self.broadcast_status(
+                    f"^5[Maps] ^7Synced +{len(added)}/~{len(updated)}/-{len(removed)} pk3(s) from R2 "
+                    f"(total {total}); reloading map to index new files..."
+                )
+            else:
+                self.broadcast_status(
+                    f"^5[Maps] ^7R2 up to date ({total} custom pk3(s)); reloading map as requested..."
+                )
+            self._reload_current_map_for_pk3s(reason="rcon-syncmaps-reload")
+        elif changed and not has_humans:
+            self._reload_current_map_for_pk3s(reason="rcon-syncmaps-empty")
+        elif changed:
+            names_preview = ", ".join((added + updated)[:3])
+            extra = f" (+{len(added) + len(updated) - 3} more)" if len(added) + len(updated) > 3 else ""
+            detail = f" ({names_preview}{extra})" if names_preview else ""
+            self.broadcast_status(
+                f"^5[Maps] ^7Synced +{len(added)}/~{len(updated)}/-{len(removed)} pk3(s){detail}. "
+                f"Ready after next map change, or run ^3rcon syncmaps reload^7."
+            )
+        else:
+            self.broadcast_status(f"^5[Maps] ^7Already up to date with R2 ({total} custom pk3(s)).")
+
+    def _periodic_maps_sync_loop(self) -> None:
+        poll_s = max(15, R2_MAPS_SYNC_INTERVAL_S)
+        while not self.shutting_down:
+            time.sleep(poll_s)
+            if (
+                self.shutting_down
+                or self.standby
+                or self.migrating.locked()
+                or not self.map_ready.is_set()
+                or not self.maps_r2.enabled
+            ):
+                continue
+            try:
+                res = self.sync_maps_from_r2(reason="periodic", timeout=20.0)
+                if not res.get("ok"):
+                    continue
+                added = res.get("added") or []
+                updated = res.get("updated") or []
+                removed = res.get("removed") or []
+                if not (added or updated or removed):
+                    continue
+                ok_st, _, humans = self._query_local_getstatus(timeout=1.5)
+                if ok_st and not humans and not self.migrating.locked() and not self.standby:
+                    self._reload_current_map_for_pk3s(reason="periodic-empty")
+                elif ok_st and humans:
+                    self.broadcast_status(
+                        f"^5[Maps] ^7Synced +{len(added)}/~{len(updated)}/-{len(removed)} map pk3(s) from R2 "
+                        f"(loadable after next map change, or ^3rcon syncmaps reload^7)."
+                    )
+            except Exception as e:
+                log(f"[R2-maps] Periodic sync error: {e}")
 
     def prefetch_db_from_r2_async(self) -> None:
         """On standby boot, use persistent local volume immediately (0B R2 download) or prefetch from R2 on empty volume."""
@@ -2367,7 +3058,12 @@ class OpenJKSupervisor:
             if not idle_m:
                 return False, "no idle responder machine (metadata.jka_role=idle) found in app"
 
-            info_fields = self._query_local_getinfo(timeout=1.5) or dict(self._last_info_fields)
+            # twice: after a region move there is no earlier answer to fall back on
+            info_fields = (
+                self._query_local_getinfo(timeout=1.5)
+                or self._query_local_getinfo(timeout=1.5)
+                or dict(self._last_info_fields)
+            )
             parsed_status = self._parse_infostring(infostr)
             idle_state = {
                 "wake_region": self.region,
@@ -2874,7 +3570,16 @@ class OpenJKSupervisor:
                 self.last_player_activity_ts = time.monotonic()
             elif line.startswith("Rcon from ") and "): " in line:
                 rcmd = line.split("): ", 1)[1].strip().lower()
-                if (
+                if rcmd == "syncmaps" or rcmd.startswith("syncmaps "):
+                    if not self.standby and not self.migrating.locked():
+                        reload_now = "reload" in rcmd.split()[1:]
+                        threading.Thread(
+                            target=self._handle_rcon_syncmaps,
+                            kwargs={"reload_now": reload_now},
+                            name="rcon-syncmaps",
+                            daemon=True,
+                        ).start()
+                elif (
                     rcmd.startswith("map ")
                     or rcmd.startswith("devmap ")
                     or rcmd.startswith("map_restart")
@@ -2965,6 +3670,13 @@ class OpenJKSupervisor:
 
         # Copy synced /data/enhanced.db -> basepath/enhanced.db BEFORE migrate_prepare runs SV_SpawnServer -> DB::Load()
         self._sync_volume_db_to_engine()
+
+        # Ensure custom R2 .pk3s are synced & symlinked BEFORE migrate_prepare runs SV_SpawnServer -> FS_Restart()
+        if self.maps_r2.enabled:
+            if not self.maps_sync_done.is_set():
+                self.maps_sync_done.wait(timeout=25.0)
+            elif self._maps_last_sync_mono <= 0.0 or (time.monotonic() - self._maps_last_sync_mono) > 15.0:
+                self.sync_maps_from_r2(reason="prepare", timeout=15.0)
 
         while not self.prepare_queue.empty():
             self.prepare_queue.get_nowait()
@@ -3500,6 +4212,8 @@ class OpenJKSupervisor:
             engine_path = os.path.join(self.homepath, "migrate_engine.bin")
             game_filename = "migrate_game.bin"
             t_freeze = time.monotonic()
+            # from here on a failure must unfreeze: an export that times out still freezes the engine when it finishes
+            frozen = True
             self.send_cmd(f'migrate_export "{engine_path}" "{game_filename}"')
             try:
                 status, detail = self.export_queue.get(timeout=10.0)
@@ -3507,7 +4221,6 @@ class OpenJKSupervisor:
                 raise RuntimeError("Timeout waiting for MIGRATE_EXPORT_OK")
             if status != "ok":
                 raise RuntimeError(f"Export failed: {detail}")
-            frozen = True
             log(f"Source frozen & exported in {(time.monotonic() - t_freeze)*1000:.0f} ms: {detail}")
 
             # Finalize active console log segment right after export so zero lines are lost
@@ -3732,6 +4445,11 @@ def make_handler(sup: OpenJKSupervisor):
                     "r2_volume_cache_hit": sup.r2_volume_cache_hit,
                     "r2_queue_size": sup.r2_queue.qsize(),
                     "r2_last_error": sup.r2_last_error,
+                    "r2_maps_enabled": sup.maps_r2.enabled,
+                    "r2_maps_bucket": sup.maps_r2.bucket if sup.maps_r2.enabled else "",
+                    "r2_maps_count": sup.r2_maps_count,
+                    "r2_maps_total_bytes": sup.r2_maps_total_bytes,
+                    "r2_maps_last_error": sup.r2_maps_last_error,
                     "wt_enabled": sup.wt_enabled,
                     "wt_mode": "embedded",
                     "wt_port": sup.udp_port,
@@ -3791,6 +4509,17 @@ def make_handler(sup: OpenJKSupervisor):
                     payload = json.loads(raw.decode("utf-8"))
                     ok, detail = sup.handle_import(payload)
                     self._send_reply(200 if ok else 500, detail)
+                except Exception as e:
+                    self._send_reply(500, str(e))
+                return
+            if self.path == "/sync_maps":
+                try:
+                    req_body = json.loads(raw.decode("utf-8")) if raw else {}
+                    reload_now = bool(req_body.get("reload", False)) if isinstance(req_body, dict) else False
+                    res = sup.sync_maps_from_r2(reason="http-api", timeout=20.0)
+                    if reload_now and res.get("ok") and not sup.standby and not sup.migrating.locked():
+                        res["reloaded_map"] = sup._reload_current_map_for_pk3s(reason="http-api")
+                    self._send_reply(200 if res.get("ok") else 502, json.dumps(res), content_type="application/json")
                 except Exception as e:
                     self._send_reply(500, str(e))
                 return
@@ -3872,11 +4601,15 @@ def main():
         sup.bootstrap_from_r2()
     else:
         sup.prefetch_db_from_r2_async()
+        sup.prefetch_maps_from_r2_async()
 
     sup.start_engine(standby=standby)
 
     server = IPv6ThreadingHTTPServer(("::", CONTROL_PORT), make_handler(sup))
-    log(f"Control server listening on [::]:{CONTROL_PORT} (region={sup.region}, standby={standby}, r2={sup.r2.enabled})")
+    log(
+        f"Control server listening on [::]:{CONTROL_PORT} "
+        f"(region={sup.region}, standby={standby}, r2={sup.r2.enabled}, r2_maps={sup.maps_r2.enabled})"
+    )
     server.serve_forever()
 
 

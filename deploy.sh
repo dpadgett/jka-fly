@@ -50,7 +50,15 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   done
 fi
 
-# Query live server for human players before touching a running game VM
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  echo "==> Building $IMAGE ..."
+  docker build -t "$IMAGE" -f Dockerfile .
+  echo "==> Pushing $IMAGE ..."
+  flyctl auth docker
+  docker push "$IMAGE"
+fi
+
+# Query live server for human players before touching a running game VM. After the build: players may join or wake it meanwhile
 HUMANS="$(python3 - "$SERVER_ADDR" "$SERVER_PORT" << 'PY'
 import re, socket, sys
 host, port = sys.argv[1], int(sys.argv[2])
@@ -99,16 +107,8 @@ for m in json.loads(sys.stdin.read()):
 
 if [[ -n "$ACTIVE_GAME_IDS" && "$HUMANS" -gt 0 && "$FORCE" -eq 0 ]]; then
   echo "ABORTING: $HUMANS human player(s) currently connected on $ACTIVE_GAME_IDS." >&2
-  echo "Wait until the server is empty, or re-run with --force." >&2
+  echo "Wait until the server is empty, or re-run with --force. The image is pushed: add --skip-build." >&2
   exit 1
-fi
-
-if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "==> Building $IMAGE ..."
-  docker build -t "$IMAGE" -f Dockerfile .
-  echo "==> Pushing $IMAGE ..."
-  flyctl auth docker
-  docker push "$IMAGE"
 fi
 
 for entry in $STOPPED_GAME_IDS; do

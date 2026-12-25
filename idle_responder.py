@@ -1109,6 +1109,7 @@ class IdleResponder:
                 self.state["status_infostring"] = set_infostring_key(str(data["status_infostring"]), "challenge", "")
             if isinstance(data.get("info_fields"), dict):
                 merged = dict(self.state.get("info_fields") or {})
+                merged.pop("country", None)  # belongs to the region that just ran, which may not announce one
                 merged.update({str(k): str(v) for k, v in data["info_fields"].items()})
                 self.state["info_fields"] = merged
             self.state["updated_at"] = int(data.get("updated_at") or time.time())
@@ -1161,6 +1162,8 @@ class IdleResponder:
             pairs.append(("maxPing", sanitize_info_value(fields["maxPing"], 16)))
         if fields.get("minPing") and fields.get("minPing") != "0":
             pairs.append(("minPing", sanitize_info_value(fields["minPing"], 16)))
+        if fields.get("country"):
+            pairs.append(("country", sanitize_info_value(fields["country"], 2)))
         pairs.extend([
             ("autodemo", fields.get("autodemo", "1")),
             ("fdisable", fields.get("fdisable", "1")),

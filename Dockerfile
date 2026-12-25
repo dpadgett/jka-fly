@@ -1,8 +1,10 @@
-FROM registry.fly.io/jka-udp-test-dp26:assets-v2
+# the live image: carries the assets and the maps added since (ctf_ambria_refreshed_test2)
+FROM registry.fly.io/jka-udp-test-dp26:live-v38@sha256:6bcb555b42862651dcc5af83d4fee90375da3e6fffcb8516a64fb9d850bd1f18
 
 COPY openjkded.i386 /jka/openjkded.i386
 COPY jampgamei386.so /jka/base/jampgamei386.so
 COPY config/server.cfg config/125hzfull.cfg config/125hz.cfg config/30hz.cfg /jka/base/
+COPY GeoLite2-Country.mmdb /jka/GeoLite2-Country.mmdb
 COPY migrate_daemon.py /app/migrate_daemon.py
 
 RUN chmod +x /jka/openjkded.i386 /jka/base/jampgamei386.so /app/migrate_daemon.py
